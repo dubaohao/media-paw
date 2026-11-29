@@ -1,4 +1,4 @@
-<p align="center"> [中文] | [<a href="README_en.md">English</a>] | [<a href="README_es.md">Español</a>]</p>
+<p align="center"> [中文] | [<a href="README_en.md">English</a>]</p>
 
 # 📑简介
 猫爪(media-paw) 资源嗅探扩展，能够帮你筛选列出当前页面的资源。

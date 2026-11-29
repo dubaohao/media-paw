@@ -1,7 +1,32 @@
-<p align="center"> [<a href="README.md">中文</a>] | [English] | [<a href="README_es.md">Español</a>]</p>
+<p align="center"> [<a href="README.md">中文</a>] | [English]</p>
 
 # 📑Introduction
 media-paw is a resource sniffing extension that can help you filter and list the resources of the current page.
+
+# ✨Features
+
+## Resource sniffing
+- Automatically sniffs media resources on the current page and lists videos / audio / images / files in the side panel
+- Supports m3u8, MPD and live streams, with type / extension / regex filters and keyword search
+- Sort by name, size or duration; preview a single resource, copy its URL, or select several and download in bulk
+- Deep search and block list: discover more resources, or block sites you do not want to capture
+- The side panel shows resources as a download queue: queued / downloading / merging / completed / failed
+
+## Downloads
+- **m3u8 downloader**: concurrent multi-task downloads; task concurrency and per-video fragment concurrency can both be adjusted at runtime, with extra tasks queued in FIFO order
+- Failed fragments are retried automatically; when failures are few (success rate > 98% and failed fragments ≤ 10) they are skipped and the video is merged automatically
+- Failed tasks keep already-downloaded data and can be retried, force-merged (skipping failed fragments), or downloaded again
+- Pause / resume, cancel, restart from scratch, and an in-card m3u8 preview (hls.js)
+- **MPD downloader**: concurrent tasks (limit 2, extra tasks queue), persistent task records restored after refresh, multi-page protection
+- **File downloader**: multi-threaded downloads for regular files, with merge download support
+- Online FFmpeg transcode: audio-only extraction, MP4 remux, or "send to FFmpeg"
+- Stream-to-disk (StreamSaver), Save As, and auto-close the download page on completion
+
+## Integrations & settings
+- Send to Aria2 RPC, external apps / custom protocols, MQTT
+- Copy templates, title rules, file-name rules, tag replacement, custom CSS
+- Multi-language UI (Chinese, Traditional Chinese, English, Japanese, Spanish, Portuguese, Turkish, Vietnamese)
+- All data is processed locally; nothing is uploaded
 
 # 📖Installation
 ## 🐴Chrome
@@ -38,9 +63,8 @@ The development build outputs to `build/chrome-mv3-dev` (extension name is prefi
 - `npm run package`: package into zip/crx
 
 # 📚Compatibility
-After version 1.0.17, Chromium kernel version 93 or above is required.
-Use version 1.0.16 if below 93.
-For full functionality, use version 104 or above.
+Requires Chromium kernel version 93 or above (see `minimum_chrome_version` in the manifest).
+For full functionality (e.g. the browser side panel), version 104 or above is recommended.
 
 # 🤚🏻Disclaimer
 This extension is intended for downloading videos that you own or have authorized access to. It is prohibited to use this Tool for downloading copyrighted content without permission. Users are solely responsible for their actions, and the developer is not liable for any user behavior. This Tool is provided "as-is," and the developer assumes no direct or indirect liability.
