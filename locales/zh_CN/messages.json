@@ -222,7 +222,7 @@
         "message": "禁用"
     },
     "noData": {
-        "message": "还没闻到味儿~"
+        "message": "暂无数据～"
     },
     "regularFilterPlaceholder": {
         "message": "正则筛选 匹配资源url 回车确认"
@@ -842,6 +842,12 @@
     },
     "downloadComplete": {
         "message": "下载完成"
+    },
+    "alreadyDownloaded": {
+        "message": "该视频已下载过"
+    },
+    "downloadExists": {
+        "message": "该视频已在下载列表中"
     },
     "retryingDownload": {
         "message": "正在重新下载"

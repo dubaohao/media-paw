@@ -843,6 +843,12 @@
     "downloadComplete": {
         "message": "ダウンロード完了"
     },
+    "alreadyDownloaded": {
+        "message": "この動画はダウンロード済みです"
+    },
+    "downloadExists": {
+        "message": "この動画は既にダウンロードリストにあります"
+    },
     "retryingDownload": {
         "message": "再ダウンロード中"
     },

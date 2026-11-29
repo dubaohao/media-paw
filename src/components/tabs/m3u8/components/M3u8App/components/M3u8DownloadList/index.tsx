@@ -15,7 +15,8 @@ import type { SegmentProgress } from "~lib/m3u8-parser";
 
 /** 单个切片项：序号 / 地址 / 下载百分比，失败时可单独重试 */
 function SegmentItem({ seg }: { seg: SegmentProgress }) {
-  const { retrySegment } = useM3u8Store();
+  // buffersAvailable=false 表示缓冲已释放（失败/停止后），单分片重试已无意义
+  const { retrySegment, buffersAvailable } = useM3u8Store();
   const percent =
     seg.state === "error"
       ? (seg as any).error || String(i18n.dataFetchFailed)
@@ -41,8 +42,8 @@ function SegmentItem({ seg }: { seg: SegmentProgress }) {
       >
         {percent}
       </span>
-      {/* 失败重试 */}
-      {seg.state === "error" && (
+      {/* 失败重试：仅缓冲仍在时可用（缓冲已释放的任务改用卡片上的「从头重试」） */}
+      {seg.state === "error" && buffersAvailable && (
         <button onClick={() => retrySegment(seg.index)}>
           {i18n.retryDownload}
         </button>

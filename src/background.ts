@@ -84,7 +84,7 @@ function resetTabTitleOnNav(tabId) {
     const list = cacheData[tabId];
     if (list) {
         for (const item of list) { item.titleLocked = true; }
-        (chrome.storage.session ?? chrome.storage.local).set({ MediaData: cacheData });
+        chrome.storage.local.set({ MediaData: cacheData });
     }
     try {
         chrome.runtime.sendMessage({ Message: "pageNavReset", tabId: tabId });
@@ -124,7 +124,7 @@ chrome.alarms.onAlarm.addListener(function (alarm) {
         return;
     }
     if (alarm.name === "save") {
-        (chrome.storage.session ?? chrome.storage.local).set({ MediaData: cacheData });
+        chrome.storage.local.set({ MediaData: cacheData });
         return;
     }
 });
@@ -286,7 +286,7 @@ function findMedia(data, isRegex = false, filter = false, timer = false) {
     // 缓存数据大于9999条 清空缓存 避免内存占用过多
     if (cacheData[data.tabId].length > G.maxLength) {
         cacheData[data.tabId] = [];
-        (chrome.storage.session ?? chrome.storage.local).set({ MediaData: cacheData });
+        chrome.storage.local.set({ MediaData: cacheData });
         return;
     }
 
@@ -448,7 +448,7 @@ function save(tabId) {
         // 单个标签数据超过99条 不再保存到storage
         if (cacheData[tabId]?.length <= 99) {
             console.log(`[猫爪] save 写 storage tab=${tabId} 条数=${cacheData[tabId].length}`);
-            (chrome.storage.session ?? chrome.storage.local).set({ MediaData: cacheData }, function () {
+            chrome.storage.local.set({ MediaData: cacheData }, function () {
                 chrome.runtime.lastError && console.log(chrome.runtime.lastError);
             });
         } else {
@@ -539,7 +539,7 @@ chrome.runtime.onMessage.addListener(function (Message, sender, sendResponse) {
 
     // 从缓存中保存数据到本地
     if (Message.Message == "pushData") {
-        (chrome.storage.session ?? chrome.storage.local).set({ MediaData: cacheData });
+        chrome.storage.local.set({ MediaData: cacheData });
         sendResponse("ok");
         return true;
     }
@@ -719,7 +719,7 @@ chrome.runtime.onMessage.addListener(function (Message, sender, sendResponse) {
             } else {
                 delete cacheData[Message.tabId];
             }
-            (chrome.storage.session ?? chrome.storage.local).set({ MediaData: cacheData });
+            chrome.storage.local.set({ MediaData: cacheData });
             clearRedundant();
             // 广播给所有扩展页面（下载页等）同步清理关联任务；requestIds 精确指明被删记录，已完成任务不受影响
             try { chrome.runtime.sendMessage({ Message: "MediaDataCleared", type: true, tabId: Message.tabId, requestIds: removedIds }); } catch (e) { }
@@ -731,7 +731,7 @@ chrome.runtime.onMessage.addListener(function (Message, sender, sendResponse) {
             if (item == Message.tabId) { continue; }
             delete cacheData[item];
         }
-        (chrome.storage.session ?? chrome.storage.local).set({ MediaData: cacheData });
+        chrome.storage.local.set({ MediaData: cacheData });
         clearRedundant();
         try { chrome.runtime.sendMessage({ Message: "MediaDataCleared", type: false, tabId: Message.tabId }); } catch (e) { }
         sendResponse("OK");
@@ -744,7 +744,7 @@ chrome.runtime.onMessage.addListener(function (Message, sender, sendResponse) {
             const index = list.findIndex(item => String(item.requestId) === String(Message.requestId));
             if (index !== -1) {
                 list.splice(index, 1);
-                (chrome.storage.session ?? chrome.storage.local).set({ MediaData: cacheData });
+                chrome.storage.local.set({ MediaData: cacheData });
                 // 更新扩展图标数字（只统计未完成）
                 if (cacheData[Message.tabId] && cacheData[Message.tabId].length <= 99) {
                     const pendingCount = cacheData[Message.tabId].filter((it: any) => it?.state !== "done").length;
@@ -961,7 +961,7 @@ chrome.webNavigation.onCommitted.addListener(function (details) {
     if (details.frameId == 0 && (!['auto_subframe', 'manual_subframe', 'form_submit'].includes(details.transitionType)) && G.autoClearMode == 1) {
         delete cacheData[details.tabId];
         G.urlMap.delete(details.tabId);
-        (chrome.storage.session ?? chrome.storage.local).set({ MediaData: cacheData });
+        chrome.storage.local.set({ MediaData: cacheData });
         SetIcon({ tabId: details.tabId });
     }
 
@@ -1040,7 +1040,7 @@ chrome.commands.onCommand.addListener(function (command) {
         chrome.tabs.create({ url: "tabs/m3u8.html" });
     } else if (command == "clear") {
         delete cacheData[G.tabId];
-        (chrome.storage.session ?? chrome.storage.local).set({ MediaData: cacheData });
+        chrome.storage.local.set({ MediaData: cacheData });
         clearRedundant();
         SetIcon({ tabId: G.tabId });
     } else if (command == "enable") {

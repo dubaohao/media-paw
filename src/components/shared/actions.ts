@@ -17,9 +17,6 @@ import { sendMessage } from "./api"
 import { showTips } from "./toast-bus"
 import { i18n } from "~lib/init"
 
-/** 普通下载 id → 资源的映射表（onChanged 回调使用，由 store 注册） */
-export const downloadIdMap = new Map<number, MediaResource>()
-
 /**
  * Aria2 RPC 推送一条资源
  */
@@ -181,18 +178,13 @@ export function downloadOne(
     showTips(i18n.blobM3u8DLError, 1500)
     return null
   }
-  // m3u8 自动解析下载
-  if (G.m3u8AutoDown && data.parsing == "m3u8") {
-    openParser(data, { autoDown: true })
+  // m3u8/mpd 清单类资源：交给解析下载页（m3u8 多任务队列 / mpd 解析页），不在侧边栏直接保存
+  if (data.parsing == "m3u8" || data.parsing == "mpd") {
+    openParser(data, { autoDown: !!G.m3u8AutoDown })
     return null
   }
-  // 浏览器普通下载
-  chrome.downloads.download(
-    { url: data.url, filename: data.downFileName, saveAs: G.saveAs },
-    id => {
-      if (id != null) { downloadIdMap.set(id, data) }
-    }
-  )
+  // 其余资源交给下载器页，侧边栏只做中转，不直接保存文件
+  catDownload(data)
   return null
 }
 
@@ -219,6 +211,7 @@ export function invokeExternal(
 
 /**
  * 批量下载选中资源（对应原版 #DownFile click）
+ * 与单条下载一致：清单类资源进解析下载页，其余汇总后一次性送入下载器页
  */
 export function downloadChecked(list: MediaResource[]): void {
   if (G.enableAria2Rpc) {
@@ -226,7 +219,8 @@ export function downloadChecked(list: MediaResource[]): void {
     list.forEach(data => aria2AddUri(data))
     return
   }
-  let index = 0
+  /** 待送入下载器页的普通资源 */
+  const toDownloader: MediaResource[] = []
   for (const data of list) {
     if (
       G.m3u8dl &&
@@ -238,22 +232,13 @@ export function downloadChecked(list: MediaResource[]): void {
       chrome.tabs.create({ url })
       continue
     }
-    if (G.m3u8AutoDown && data.parsing == "m3u8") {
-      openParser(data, { autoDown: true, autoClose: true })
+    if (data.parsing == "m3u8" || data.parsing == "mpd") {
+      openParser(data, { autoDown: !!G.m3u8AutoDown, autoClose: true })
       continue
     }
-    G.downActive = true
-    index++
-    const item = data
-    setTimeout(() => {
-      chrome.downloads.download(
-        { url: item.url, filename: item.downFileName },
-        id => {
-          if (id != null) { downloadIdMap.set(id, item) }
-        }
-      )
-    }, index * 100)
+    toDownloader.push(data)
   }
+  if (toDownloader.length) { catDownload(toDownloader) }
 }
 
 /** 合并下载：全部 m3u8 走解析页合并，否则走猫抓下载器 */
@@ -285,7 +270,8 @@ export function catDownload(data: MediaResource | MediaResource[], extra: any = 
   }
   catDownloadIsProcessing = true
   const list = Array.isArray(data) ? data : [data]
-  localStorage.setItem("downloadData", JSON.stringify(list))
+  // 任务队列落盘到 chrome.storage.local（原 localStorage，扩展重载后会丢失）
+  chrome.storage.local.set({ downloadData: list })
 
   // 大于 2G 询问流式下载（保留原版行为）
   if (
@@ -298,7 +284,19 @@ export function catDownload(data: MediaResource | MediaResource[], extra: any = 
   }
 
   sendMessage({ Message: "catDownload", data: list }).then(message => {
-    if (!message || message.message != "OK") {
+    const kind = (message as any)?.message
+    // 下载页已存在同一条任务：明确提示用户，避免"点了没反应"
+    if (kind === "DUPLICATE_DONE" || kind === "DUPLICATE_RUNNING") {
+      catDownloadIsProcessing = false
+      showTips(
+        kind === "DUPLICATE_DONE"
+          ? (i18n.alreadyDownloaded || "该视频已下载过")
+          : (i18n.downloadExists || "该视频已在下载列表中"),
+        1800
+      )
+      return
+    }
+    if (!message || kind != "OK") {
       createCatDownload(list, extra)
       return
     }
@@ -316,13 +314,19 @@ function createCatDownload(data: MediaResource[], extra: any): void {
           requestId: data.map(item => item.requestId).join(","),
           ...extra
         }).toString(),
-      index: tab.index + 1,
+      // G.tabId 可能已失效（标签被关闭/为 -1）：兜底插到首位，避免 tab 为 undefined 时抛异常
+      index: (tab?.index ?? 0) + 1,
       active: false
     }
     chrome.tabs.create(arg, created => {
+      if (!created?.id) {
+        // 新建失败：立即释放处理锁，避免后续点击全部被吞掉
+        catDownloadIsProcessing = false
+        return
+      }
       const interval = setInterval(() => {
         chrome.tabs.get(created.id, t => {
-          if (chrome.runtime.lastError || t.status == "complete") {
+          if (chrome.runtime.lastError || t?.status == "complete") {
             clearInterval(interval)
             catDownloadIsProcessing = false
           }

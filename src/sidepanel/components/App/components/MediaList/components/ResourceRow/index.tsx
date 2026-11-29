@@ -24,8 +24,6 @@ import { InlinePreview, PreviewHandle } from "~components/shared/InlinePreview"
 
 interface Props {
   data: MediaResource
-  /** true=当前页分组，false=其他页分组 */
-  isCurrent: boolean
 }
 
 /** 参数确认弹层（m3u8dl / invoke 共用） */
@@ -35,7 +33,7 @@ interface ConfirmBox {
 }
 
 /** 渲染一条资源 */
-export function ResourceRow({ data, isCurrent }: Props) {
+export function ResourceRow({ data }: Props) {
   const {
     toggleCheck,
     toggleExpand,
@@ -96,7 +94,7 @@ export function ResourceRow({ data, isCurrent }: Props) {
     if (save) {
       const newTitle = (el.textContent || "").trim()
       if (newTitle && newTitle !== data._title) {
-        applyTitle(data.requestId, isCurrent, newTitle)
+        applyTitle(data.requestId, newTitle)
       }
     }
     setEditing(false)
@@ -147,7 +145,7 @@ export function ResourceRow({ data, isCurrent }: Props) {
     ).then((resp: any) => {
       stop()
       if (resp && resp.title) {
-        applyTitle(data.requestId, isCurrent, resp.title)
+        applyTitle(data.requestId, resp.title)
         showTips(i18n.hasSent || "已选取", 800)
       }
     })
@@ -231,7 +229,7 @@ export function ResourceRow({ data, isCurrent }: Props) {
   const onPlay = (e: React.MouseEvent) => {
     e.stopPropagation()
     if (isEmpty(G.Player)) {
-      if (!data.expanded) { toggleExpand(data.requestId, isCurrent) }
+      if (!data.expanded) { toggleExpand(data.requestId) }
       setTimeout(() => previewRef.current?.play(), 50)
       return
     }
@@ -265,7 +263,7 @@ export function ResourceRow({ data, isCurrent }: Props) {
   /** 删除该条资源（前端列表 + background 缓存同时清除） */
   const onRemove = (e: React.MouseEvent) => {
     e.stopPropagation()
-    removeMedia(data.requestId, isCurrent)
+    removeMedia(data.requestId)
     showTips(i18n.deleted || "已删除", 1000)
   }
 
@@ -277,7 +275,7 @@ export function ResourceRow({ data, isCurrent }: Props) {
     ) {
       return
     }
-    toggleExpand(data.requestId, isCurrent)
+    toggleExpand(data.requestId)
   }
 
   const faviconUrl = data.favIconUrl || favicon.get(data.webUrl || "")
@@ -285,8 +283,11 @@ export function ResourceRow({ data, isCurrent }: Props) {
 
   /** 本条资源的下载进度状态（m3u8/下载器/MPD 广播；普通浏览器下载无进度广播） */
   const dlState = progress.get(data.requestId)
-  /** 下载中状态徽章文案：merging/saving/complete/error 显示文字，下载中显示百分比 */
+  /** 下载阶段：优先实时广播，其次用记录状态兜底（侧边栏重开后排队中的行也能显示「等待下载」） */
+  const dlPhase = dlState?.phase ?? (data.state === "queued" ? "queued" : undefined)
+  /** 下载中状态徽章文案：queued/paused/merging/saving/complete/error 显示文字，下载中显示百分比 */
   const dlBadge = (() => {
+    if (dlPhase === "queued") { return i18n.waitDownload || "等待下载..." }
     if (!dlState) { return null }
     if (dlState.phase === "paused") { return i18n.paused || "已暂停" }
     if (dlState.phase === "merging") { return i18n.merging || "合并中" }
@@ -318,8 +319,12 @@ export function ResourceRow({ data, isCurrent }: Props) {
           type="checkbox"
           className="DownCheck"
           checked={!!data.checked}
-          disabled={data.state === "downloading" || data.state === "merging"}
-          onChange={() => toggleCheck(data.requestId, isCurrent)}
+          disabled={
+            data.state === "downloading" ||
+            data.state === "merging" ||
+            data.state === "queued"
+          }
+          onChange={() => toggleCheck(data.requestId)}
           onClick={e => e.stopPropagation()}
         />
         {G.ShowWebIco && (
@@ -368,8 +373,12 @@ export function ResourceRow({ data, isCurrent }: Props) {
           </span>
         )}
         <span className={"size" + (data.size ? "" : " hide")}>{data.size}</span>
-        {/* 下载按钮三态：下载中=暂停、已暂停=继续、其余=发起下载 */}
-        {dlState?.phase === "downloading" ? (
+        {/* 下载按钮四态：排队中=等待、下载中=暂停、已暂停=继续、其余=发起下载 */}
+        {dlPhase === "queued" ? (
+          <span className="icon download queuedBtn" title={i18n.waitDownload || "等待下载..."}>
+            ⏳
+          </span>
+        ) : dlState?.phase === "downloading" ? (
           <span
             className="icon download pauseBtn"
             title={i18n.pauseDownload}

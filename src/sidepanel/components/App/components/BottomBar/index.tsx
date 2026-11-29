@@ -55,23 +55,24 @@ export const BottomBar = forwardRef<HTMLDivElement, Props>(
   function BottomBar({ view, onTools, onSite }, ref) {
     const {
       current,
-      other,
       getChecked,
       setCheckedAll,
       dedupe,
-      clearAll,
+      clearGroup,
       buttonState
     } = useMediaStore()
     const checkedData = getChecked()
     /** 非 media 视图时隐藏列表相关操作按钮 */
     const listOnly = view === "media" ? "" : " hide"
 
-    /** 可勾选资源数（可见 且 非下载中/合并中；busy 记录勾选框禁用，不参与全选） */
+    /** 可勾选资源数（可见 且 非下载中/合并中/排队中；busy 记录勾选框禁用，不参与全选） */
     let selectableTotal = 0
     const isSelectable = (item: MediaResource) =>
-      !item.hidden && item.state !== "downloading" && item.state !== "merging"
+      !item.hidden &&
+      item.state !== "downloading" &&
+      item.state !== "merging" &&
+      item.state !== "queued"
     for (const item of current.values()) { if (isSelectable(item)) { selectableTotal++ } }
-    for (const item of other.values()) { if (isSelectable(item)) { selectableTotal++ } }
     /** 全选状态：可勾选资源全部被勾选（getChecked 已过滤 busy 记录） */
     const allSelected =
       selectableTotal > 0 && checkedData.length === selectableTotal
@@ -108,7 +109,7 @@ export const BottomBar = forwardRef<HTMLDivElement, Props>(
     }
 
     /**
-     * 批量操作按钮配置：按重要性从高到低排列（均作用于当前页+其他页整个列表）
+     * 批量操作按钮配置：按重要性从高到低排列（均作用于当前页列表）
      * 空间不足时从队尾（清空）开始依次收进 ⋯ 菜单
      */
     const actions = [
@@ -125,7 +126,7 @@ export const BottomBar = forwardRef<HTMLDivElement, Props>(
         disabled: !canMerge
       },
       { id: "dedupe", label: i18n.deleteDuplicateFilenames, run: dedupe },
-      { id: "clear", label: i18n.clear, run: clearAll, danger: true }
+      { id: "clear", label: i18n.clear, run: clearGroup, danger: true }
     ]
     /** 平铺部分 = 队首（重要）按钮；窄屏下队尾按钮被收纳进 ⋯ 菜单 */
     const flat = actions.slice(0, actions.length - tier)

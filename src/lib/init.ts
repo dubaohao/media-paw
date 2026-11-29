@@ -165,6 +165,8 @@ G.OptionLists = {
     invokeConfirm: false,
     // m3u8解析器默认参数
     M3u8Thread: 6,
+    /** 任务级并发上限：同时下载的 m3u8 任务数（设置页/下载页右上角可调） */
+    M3u8MaxTasks: 5,
     M3u8Mp4: false,
     M3u8OnlyAudio: false,
     M3u8SkipDecrypt: false,
@@ -252,8 +254,8 @@ export const reJSONparse = /([{,]\s*)([\w-]+)(\s*:)/g;
  *  SW 重启后 getAllData/getData 必须等它 resolve，否则侧边栏会在恢复窗口期拿到空壳快照；
  *  恢复完成后广播 cacheDataReady，已打开的侧边栏收到后重新全量对账补缺失 */
 export const cacheDataReady: Promise<void> = new Promise(function (resolve) {
-    // 断开重新连接后 立刻把local里MediaData数据交给cacheData
-    (chrome.storage.session ?? chrome.storage.local).get({ MediaData: {} }, function (items) {
+    // 从 storage.local 恢复嗅探列表（扩展重载/浏览器重启后仍在，浏览器重启时由 background 的 onStartup 清空）
+    chrome.storage.local.get({ MediaData: {} }, function (items) {
         if (items.MediaData.init) {
             cacheData = {};
         } else {
@@ -270,7 +272,7 @@ export const cacheDataReady: Promise<void> = new Promise(function (resolve) {
                 }
             }
             if (stateFixed) {
-                (chrome.storage.session ?? chrome.storage.local).set({ MediaData: cacheData });
+                chrome.storage.local.set({ MediaData: cacheData });
             }
         }
         resolve();
@@ -431,16 +433,32 @@ chrome.storage.onChanged.addListener(function (changes, namespace) {
     }
 });
 
-// 扩展升级，清空本地储存
+/**
+ * 浏览器启动：上一会话的 tabId 已全部失效，重置持久化的嗅探列表，
+ * 避免旧标签的数据被挂到新标签上（扩展重载不触发 onStartup，所以重载后列表仍保留）
+ */
+chrome.runtime.onStartup.addListener(function () {
+    // 写入 init 标记：即使启动窗口期先恢复了上一会话的数据，读到 init 也会重置为空
+    chrome.storage.local.set({ MediaData: { init: true } }, function () {
+        cacheData = {};
+    });
+});
+
+// 扩展升级（含开发者模式重载），清理运行期临时数据，保留持久数据
 chrome.runtime.onInstalled.addListener(function (details) {
     if (details.reason == "update") {
-        chrome.storage.local.clear(function () {
-            if (chrome.storage.session) {
-                chrome.storage.session.clear(InitOptions);
-            } else {
-                InitOptions();
+        // 只清理运行期临时键（tabId 相关的会话数据）；嗅探列表 MediaData、
+        // 下载队列 downloadData 与 m3u8/mpd 任务记录都保留，实现扩展重载后不丢
+        chrome.storage.local.remove(
+            [...Object.keys(G.LocalVar), "m3u8PageOwner", "mpdPageOwner"],
+            function () {
+                if (chrome.storage.session) {
+                    chrome.storage.session.clear(InitOptions);
+                } else {
+                    InitOptions();
+                }
             }
-        });
+        );
         chrome.alarms.create("nowClear", { when: Date.now() + 3000 });
     }
     if (details.reason == "install") {

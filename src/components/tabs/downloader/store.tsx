@@ -58,6 +58,27 @@ export interface ProgressInfo {
     contentLength: number
 }
 
+/** downloadData 持久化条数上限（只保留最新，避免 storage.local 配额被历史任务写满） */
+const DOWNLOAD_DATA_LIMIT = 200
+
+/** downloadData 写入串行链：chrome.storage 是异步读改写，串行化避免并发消息互相覆盖 */
+let downloadDataChain: Promise<any> = Promise.resolve()
+
+/**
+ * 追加一条任务数据到 chrome.storage.local 的 downloadData（替代原 localStorage）
+ * @param item 单条任务（MediaResource）
+ */
+function appendDownloadData(item: any): void {
+    downloadDataChain = downloadDataChain
+        .then(() => chrome.storage.local.get({ downloadData: [] }))
+        .then((res: any) => {
+            const arr = Array.isArray(res.downloadData) ? res.downloadData : []
+            arr.push(item)
+            return chrome.storage.local.set({ downloadData: arr.slice(-DOWNLOAD_DATA_LIMIT) })
+        })
+        .catch(() => { /* 存储不可用时忽略，不影响下载本身 */ })
+}
+
 interface DownloaderStoreValue {
     /** 分片视图列表 */
     fragments: FragmentView[]
@@ -181,6 +202,8 @@ function sendFile(
 export function DownloaderStoreProvider(props: { children: React.ReactNode }) {
     /** Downloader 实例（在 ref 中，避免重渲染） */
     const downRef = useRef<Downloader | null>(null)
+    /** chrome.downloads 下载 id → 该分片的 object URL（下载结束/中断后 revoke，避免 Blob 常驻内存） */
+    const downloadUrlMap = useRef<Map<number, string>>(new Map())
     /** 分片视图数组 */
     const [fragments, setFragments] = useState<FragmentView[]>([])
     /** 进度 Map */
@@ -325,13 +348,20 @@ export function DownloaderStoreProvider(props: { children: React.ReactNode }) {
                 return
             }
 
-            // 直接下载
+            // 直接下载（object URL 交给浏览器后，需要在下载终态时 revoke，否则整段 Blob 会一直占内存）
             updateView(fragment.index, { error: i18n.saving })
+            const objectUrl = URL.createObjectURL(blob)
             chrome.downloads.download({
-                url: URL.createObjectURL(blob),
+                url: objectUrl,
                 filename: fragment.downFileName,
                 saveAs: G.saveAs
             }, function (downloadId: number) {
+                if (!downloadId) {
+                    // 发起失败：立即释放
+                    try { URL.revokeObjectURL(objectUrl) } catch { /* ignore */ }
+                    return
+                }
+                downloadUrlMap.current.set(downloadId, objectUrl)
                 fragment.downId = downloadId
                 updateView(fragment.index, { downId: downloadId })
             })
@@ -588,7 +618,16 @@ export function DownloaderStoreProvider(props: { children: React.ReactNode }) {
     useEffect(() => {
         if (!chrome.downloads?.onChanged) { return }
         const listener = (delta: any) => {
-            if (!delta.state || delta.state.current !== "complete") { return }
+            if (!delta.state) { return }
+            // 下载到达终态（完成/中断）后回收对应的 object URL
+            if (delta.state.current === "complete" || delta.state.current === "interrupted") {
+                const url = downloadUrlMap.current.get(delta.id)
+                if (url) {
+                    try { URL.revokeObjectURL(url) } catch { /* ignore */ }
+                    downloadUrlMap.current.delete(delta.id)
+                }
+            }
+            if (delta.state.current !== "complete") { return }
             const down = downRef.current
             if (!down) { return }
             const fragment = down.fragments.find((f: any) => f.downId === delta.id)
@@ -619,16 +658,30 @@ export function DownloaderStoreProvider(props: { children: React.ReactNode }) {
                     sendResponse({ message: "FFmpeg", tabId: configRef.current.tabId })
                     return
                 }
+                // 已存在同 requestId 的任务：不重复添加，回传状态让调用方给出提示
+                // （否则 addFragment 会静默跳过，用户点下载后没有任何反馈）
+                const down = downRef.current
+                if (down) {
+                    const allExist = msg.data.every((item: any) =>
+                        down.fragments.some((f: any) => String(f.requestId) === String(item.requestId)))
+                    if (allExist) {
+                        // 全部分片都处于成功态 → 已下载完成，否则视为仍在下载列表中
+                        const allDone = msg.data.every((item: any) => {
+                            const view = fragmentsWork.current.find(v => String(v.requestId) === String(item.requestId))
+                            return view?.state === "success"
+                        })
+                        sendResponse({
+                            message: allDone ? "DUPLICATE_DONE" : "DUPLICATE_RUNNING",
+                            tabId: configRef.current.tabId
+                        })
+                        return
+                    }
+                }
                 setHeaders(msg.data, () => {
                     for (const fragment of msg.data) {
                         addFragment(fragment)
-                        // 数据储存到 localStorage
-                        try {
-                            const stored = localStorage.getItem("downloadData")
-                            const arr = stored ? JSON.parse(stored) : []
-                            arr.push(fragment)
-                            localStorage.setItem("downloadData", JSON.stringify(arr))
-                        } catch (e) { /* localStorage 不可用 */ }
+                        // 任务数据落盘到 chrome.storage.local（串行写入，扩展重载后仍在）
+                        appendDownloadData(fragment)
                     }
                 }, configRef.current.tabId)
                 sendResponse({ message: "OK", tabId: configRef.current.tabId })
@@ -658,19 +711,34 @@ export function DownloaderStoreProvider(props: { children: React.ReactNode }) {
         return () => chrome.runtime.onMessage.removeListener(listener)
     }, [addFragment, autoClose, updateView])
 
-    /** 页面卸载前关闭所有未完成的下载流 */
+    /** 页面关闭前：有未完成的分片时弹原生"确认离开"，避免误关导致下载中断 */
     useEffect(() => {
-        const onUnload = (e: BeforeUnloadEvent) => {
+        /** 是否还有分片在等待/下载中（成功、失败、已停止均不再拦截） */
+        const hasUnfinished = () =>
+            fragmentsWork.current.some(v => v.state === "waiting" || v.state === "running")
+
+        const onBeforeUnload = (e: BeforeUnloadEvent) => {
+            if (!hasUnfinished()) { return }
+            // 浏览器只显示通用文案（无法自定义），且要求页面内有过用户交互才会弹出
+            e.preventDefault()
+            e.returnValue = ""
+        }
+
+        /** 真正卸载时才关闭未完成的下载流（用户取消关闭时不能提前关流） */
+        const onPageHide = () => {
             const down = downRef.current
             if (!down) { return }
-            const streams = down.fragments.filter((f: any) => f.fileStream)
-            if (streams.length) {
-                e.preventDefault()
-                streams.forEach((f: any) => f.fileStream.close())
-            }
+            down.fragments
+                .filter((f: any) => f.fileStream)
+                .forEach((f: any) => { try { f.fileStream.close() } catch { /* ignore */ } })
         }
-        window.addEventListener("beforeunload", onUnload)
-        return () => window.removeEventListener("beforeunload", onUnload)
+
+        window.addEventListener("beforeunload", onBeforeUnload)
+        window.addEventListener("pagehide", onPageHide)
+        return () => {
+            window.removeEventListener("beforeunload", onBeforeUnload)
+            window.removeEventListener("pagehide", onPageHide)
+        }
     }, [])
 
     const value: DownloaderStoreValue = {

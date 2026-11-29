@@ -1,5 +1,6 @@
 // @ts-nocheck
 import { G, cacheData, i18n, reFilterFileName, reTemplates, reJSONparse } from "./init";
+import { showTips } from "~components/shared/toast-bus";
 
 /**
  * 小于10的数字前面加0
@@ -428,7 +429,7 @@ export function clearRedundant() {
         const allTabId = new Set(tabs.map(tab => tab.id));
 
         // 已关闭标签的嗅探数据保留：不再随标签关闭清理 cacheData，
-        // 数据一直存在，直到用户手动清空 / 单标签超上限自动清 / 浏览器重启（session storage）
+        // 数据一直存在，直到用户手动清空 / 单标签超上限自动清 / 浏览器重启（由 onStartup 重置）
 
         // 清理
         G.urlMap.forEach((_, key) => {
@@ -700,17 +701,44 @@ export function closeTab(tabId = 0) {
  * @param {Object} options 选项
  */
 /**
+ * 读取解析器下载页主实例所在标签页（页面通过 storage 会话锁维护心跳）
+ * @param {String} key 主实例锁的 storage key（m3u8PageOwner / mpdPageOwner）
+ * @param {Function} cb 回调：活跃主实例的 tabId，没有则 undefined
+ */
+function readParserOwnerTabId(key, cb) {
+    const area = (chrome.storage as any).session || chrome.storage.local;
+    try {
+        area.get(key, function (res) {
+            if (chrome.runtime.lastError) { cb(undefined); return; }
+            const owner = res && res[key];
+            if (owner && owner.tabId != null && Date.now() - (owner.ts || 0) < 12000) {
+                cb(owner.tabId);
+            } else {
+                cb(undefined);
+            }
+        });
+    } catch (e) {
+        cb(undefined);
+    }
+}
+
+/**
  * 打开解析页（m3u8/mpd/json）
- * m3u8 页为多任务页面：优先向已打开的 m3u8.html 追加任务（m3u8AddTask 消息），
+ * m3u8/mpd 页为多任务页面：优先向已打开的对应下载页追加任务（m3u8AddTask/mpdAddTask 消息），
  * 页面不存在或 500ms 内无响应时兜底新开标签页（URL 参数初始化首个任务）
  * @param {Object} data 资源对象
  * @param {Object} options 选项（autoDown/autoClose/ffmpeg/taskId/quantity 等）
  */
 export function openParser(data, options = {}) {
-    chrome.tabs.get(G.tabId, function (tab) {
+    // 来源标签页：用于取网页地址（留档）与新建标签页的插入位置
+    const sourceTabId = data.tabId == -1 ? G.tabId : data.tabId;
+    chrome.tabs.get(sourceTabId, function (tab) {
         const page = `/tabs/${data.parsing ? data.parsing : "m3u8"}.html`;
+        // 来源网页地址：留档用，重开任务后仍能回到视频所在页面
+        const tabUrl = tab?.url || "";
         const url = `${page}?${new URLSearchParams({
             url: data.url,
+            tabUrl,
             title: data._title || data.title,  // 传原始标题，避免 HTML 实体
             filename: data.downFileName,
             tabid: data.tabId == -1 ? G.tabId : data.tabId,
@@ -719,62 +747,93 @@ export function openParser(data, options = {}) {
             requestHeaders: data.requestHeaders ? JSON.stringify(data.requestHeaders) : undefined,
             ...Object.fromEntries(Object.entries(options).map(([key, value]) => [key, typeof value === 'boolean' ? 1 : value])),
         })}`;
-        /** 兜底：新开标签页（后台打开，进度回传 popup 显示） */
-        const create = () => {
+        /**
+         * 兜底：新开标签页（后台打开，进度回传 popup 显示）
+         * @param {Boolean} takeover true=已有主实例但无响应，新页直接接管，避免新页又降级为副实例
+         */
+        const create = (takeover = false) => {
             chrome.tabs.create({
-                url: url,
-                index: tab.index + 1,
+                url: takeover ? url + "&takeover=1" : url,
+                index: (tab?.index ?? 0) + 1,
                 active: false
             });
         };
-        // 仅 m3u8 页支持多任务追加（mpd/json 页未改造，保持新开）
-        if (page !== "/tabs/m3u8.html") {
+        // 仅 m3u8/mpd 页支持多任务追加（json 页未改造，保持新开）
+        const isM3U8Page = page === "/tabs/m3u8.html";
+        const isMpdPage = page === "/tabs/mpd.html";
+        if (!isM3U8Page && !isMpdPage) {
             create();
             return;
         }
-        // 查找已打开的 m3u8 下载页，向其追加任务
-        chrome.tabs.query({ url: chrome.runtime.getURL("tabs/m3u8.html") + "*" }, function (tabs) {
-            const target = tabs[tabs.length - 1];
-            if (target?.id == null) {
-                create();
-                return;
-            }
-            // 追加任务参数（与 URL 参数同源，字段名为 camelCase）
-            const params = {
-                url: data.url,
-                title: data._title || data.title,
-                fileName: data.downFileName,
-                tabId: data.tabId == -1 ? G.tabId : data.tabId,
-                initiator: data.initiator || "",
-                requestHeaders: data.requestHeaders || {},
-                requestId: data.requestId || null,
-                autoDown: options.autoDown ? true : undefined,
-                autoClose: options.autoClose ? true : undefined,
-                ffmpeg: options.ffmpeg != null ? String(options.ffmpeg) : null,
-                taskId: options.taskId != null ? String(options.taskId) : null,
-                quantity: options.quantity != null ? String(options.quantity) : null
-            };
-            /** 是否已做出追加/新建的决定（防止超时兜底与迟到响应双开） */
-            let settled = false;
-            try {
-                chrome.tabs.sendMessage(target.id, { Message: "m3u8AddTask", params }, function (resp) {
+        // 各下载页的主实例锁 key 与追加任务消息
+        const ownerKey = isM3U8Page ? "m3u8PageOwner" : "mpdPageOwner";
+        const addTaskMessage = isM3U8Page ? "m3u8AddTask" : "mpdAddTask";
+        // 优先投递给活跃主实例所在页面，避免把任务发到副实例后丢失
+        readParserOwnerTabId(ownerKey, function (ownerTabId) {
+            // 查找已打开的对应下载页，向其追加任务
+            chrome.tabs.query({ url: chrome.runtime.getURL(page.slice(1)) + "*" }, function (tabs) {
+                const target = (ownerTabId != null && tabs.find(t => t.id === ownerTabId)) || tabs[tabs.length - 1];
+                if (target?.id == null) {
+                    // mpd 页兜底新开时直接接管；m3u8 保持原有行为（仅存在主实例时接管）
+                    create(isMpdPage ? true : ownerTabId != null);
+                    return;
+                }
+                // 追加任务参数（与 URL 参数同源，字段名为 camelCase）
+                const baseParams = {
+                    url: data.url,
+                    tabUrl,
+                    title: data._title || data.title,
+                    fileName: data.downFileName,
+                    tabId: data.tabId == -1 ? G.tabId : data.tabId,
+                    initiator: data.initiator || "",
+                    requestHeaders: data.requestHeaders || {},
+                    requestId: data.requestId || null,
+                    // mpd 页启用自动下载（m3u8 分支会按原有逻辑再覆盖一次）
+                    autoDown: options.autoDown ? true : undefined,
+                };
+                const params = isM3U8Page
+                    ? {
+                        ...baseParams,
+                        autoDown: options.autoDown ? true : undefined,
+                        autoClose: options.autoClose ? true : undefined,
+                        ffmpeg: options.ffmpeg != null ? String(options.ffmpeg) : null,
+                        taskId: options.taskId != null ? String(options.taskId) : null,
+                        quantity: options.quantity != null ? String(options.quantity) : null
+                    }
+                    : baseParams;
+                /** 是否已做出追加/新建的决定（防止超时兜底与迟到响应双开） */
+                let settled = false;
+                try {
+                    chrome.tabs.sendMessage(target.id, { Message: addTaskMessage, params }, function (resp) {
+                        if (settled) { return; }
+                        settled = true;
+                        // 下载页已有同一任务：给出明确提示，避免点了下载没有任何反应
+                        if (resp?.duplicate) {
+                            showTips(
+                                resp.state === "complete"
+                                    ? (i18n.alreadyDownloaded || "该视频已下载过")
+                                    : (i18n.downloadExists || "该视频已在下载列表中"),
+                                1800
+                            );
+                            return;
+                        }
+                        if (!chrome.runtime.lastError && resp?.ok) {
+                            // 页面已接收任务：保持后台，不抢焦点
+                            return;
+                        }
+                        // 主实例页面存在但未响应：新页直接接管，避免降级成副实例
+                        create(isMpdPage ? true : ownerTabId != null);
+                    });
+                } catch (e) {
+                    create(isMpdPage ? true : ownerTabId != null);
+                }
+                // 页面 500ms 内未响应（未加载完成/无监听）：兜底新开
+                setTimeout(function () {
                     if (settled) { return; }
                     settled = true;
-                    if (!chrome.runtime.lastError && resp?.ok) {
-                        // 页面已接收任务：保持后台，不抢焦点
-                        return;
-                    }
-                    create();
-                });
-            } catch (e) {
-                create();
-            }
-            // 页面 500ms 内未响应（未加载完成/无监听）：兜底新开
-            setTimeout(function () {
-                if (settled) { return; }
-                settled = true;
-                create();
-            }, 500);
+                    create(isMpdPage ? true : ownerTabId != null);
+                }, 500);
+            });
         });
     });
 }

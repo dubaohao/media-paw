@@ -28,6 +28,8 @@ function getUrlParams() {
   }
   return {
     url,
+    // 来源网页地址（openParser 传入，用于留档）
+    tabUrl: params.get("tabUrl"),
     requestHeaders,
     requestId: params.get("requestId"),
     title: params.get("title"),
@@ -48,6 +50,7 @@ export default function M3u8Root() {
   return (
     <M3u8StoreProvider
       url={params.url}
+      tabUrl={params.tabUrl}
       requestHeaders={params.requestHeaders}
       requestId={params.requestId}
       title={params.title}

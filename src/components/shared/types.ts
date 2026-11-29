@@ -52,7 +52,7 @@ export interface ProgressState {
   /** 单文件字节进度 */
   received?: number
   totalBytes?: number
-  phase?: "downloading" | "paused" | "merging" | "saving" | "complete" | "error"
+  phase?: "downloading" | "queued" | "paused" | "merging" | "saving" | "complete" | "error"
   failed?: boolean
 }
 

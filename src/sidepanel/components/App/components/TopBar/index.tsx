@@ -24,9 +24,9 @@ interface Props {
 
 /** 顶部导航栏 */
 export function TopBar({ keysOpen, onToggleKeys, sideMode, showCurrentPage, sideType }: Props) {
-  const { current, other, keys, buttonState, updateButton, syncData } = useMediaStore()
+  const { current, keys, buttonState, updateButton, syncData } = useMediaStore()
 
-  const total = current.size + other.size
+  const total = current.size
 
   /** 暂停/恢复嗅探 */
   const toggleEnable = () => {

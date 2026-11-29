@@ -8,7 +8,7 @@
  * - 静态样式（public/options）由 src/downloader.tsx 入口 import；mobile.css 与 G.css 由 loadCSS 注入
  * - 等待 G 初始化完成
  * - 无 requestId 时显示 UrlInputForm
- * - 有 requestId 时从 localStorage 或后台拉取数据，调 store.startWithData 启动下载
+ * - 有 requestId 时从 chrome.storage.local 或后台拉取数据，调 store.startWithData 启动下载
  * - 渲染 FragmentGrid + DownloadList + 全局按钮（停止/打开目录/autoClose）
  */
 import React, { useEffect, useState } from "react"
@@ -62,12 +62,11 @@ export function DownloaderApp({ requestId, ffmpeg, downStream }: Props) {
                     return
                 }
 
-                // 优先从 localStorage 的 downloadData 提取任务数据
-                const remainingIds = [...requestId]
-                const data: any[] = []
-                try {
-                    const stored = localStorage.getItem("downloadData")
-                    const downloadData = stored ? JSON.parse(stored) : []
+                // 优先从 chrome.storage.local 的 downloadData 提取任务数据
+                chrome.storage.local.get({ downloadData: [] }, (items: any) => {
+                    const remainingIds = [...requestId]
+                    const data: any[] = []
+                    const downloadData = Array.isArray(items?.downloadData) ? items.downloadData : []
                     for (const item of downloadData) {
                         if (requestId.includes(String(item.requestId))) {
                             data.push(item)
@@ -75,32 +74,10 @@ export function DownloaderApp({ requestId, ffmpeg, downStream }: Props) {
                             if (idx >= 0) { remainingIds.splice(idx, 1) }
                         }
                     }
-                } catch (e) { /* localStorage 不可用 */ }
 
-                // downloadData 已经覆盖所有 requestId 直接启动
-                if (!remainingIds.length) {
-                    setHeaders(data, () => {
-                        store.startWithData(data, {
-                            downStream,
-                            ffmpeg: ffmpeg || undefined,
-                            tabId: currentTabId
-                        })
-                        setReady(true)
-                    }, currentTabId)
-                    return
-                }
-
-                // 从后台获取剩余数据
-                chrome.runtime.sendMessage(
-                    { Message: "getData", requestId: remainingIds },
-                    function (resp: any) {
-                        if (resp === "error" || !Array.isArray(resp) || chrome.runtime.lastError || resp.length === 0) {
-                            alert(i18n.dataFetchFailed)
-                            setReady(true)
-                            return
-                        }
-                        data.push(...resp)
-                        setHeaders(resp, () => {
+                    // downloadData 已经覆盖所有 requestId 直接启动
+                    if (!remainingIds.length) {
+                        setHeaders(data, () => {
                             store.startWithData(data, {
                                 downStream,
                                 ffmpeg: ffmpeg || undefined,
@@ -108,8 +85,30 @@ export function DownloaderApp({ requestId, ffmpeg, downStream }: Props) {
                             })
                             setReady(true)
                         }, currentTabId)
+                        return
                     }
-                )
+
+                    // 从后台获取剩余数据
+                    chrome.runtime.sendMessage(
+                        { Message: "getData", requestId: remainingIds },
+                        function (resp: any) {
+                            if (resp === "error" || !Array.isArray(resp) || chrome.runtime.lastError || resp.length === 0) {
+                                alert(i18n.dataFetchFailed)
+                                setReady(true)
+                                return
+                            }
+                            data.push(...resp)
+                            setHeaders(resp, () => {
+                                store.startWithData(data, {
+                                    downStream,
+                                    ffmpeg: ffmpeg || undefined,
+                                    tabId: currentTabId
+                                })
+                                setReady(true)
+                            }, currentTabId)
+                        }
+                    )
+                })
             })
         })
         // eslint-disable-next-line react-hooks/exhaustive-deps

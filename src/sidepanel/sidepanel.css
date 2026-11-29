@@ -307,7 +307,8 @@ body {
 /* 暂停/继续按钮（span 替代 img.download，下载中/已暂停状态显示）：
    inline-flex 方块居中，与旁边 img 图标垂直对齐 */
 .panel-heading .pauseBtn,
-.panel-heading .resumeBtn {
+.panel-heading .resumeBtn,
+.panel-heading .queuedBtn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -318,6 +319,11 @@ body {
     line-height: 1;
     cursor: pointer;
     user-select: none;
+}
+/* 排队等待中：不可点击，降低存在感 */
+.panel-heading .queuedBtn {
+    cursor: default;
+    opacity: 0.65;
 }
 .panel-heading .pauseBtn {
     color: var(--switch-on-color);

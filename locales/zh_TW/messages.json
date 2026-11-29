@@ -222,7 +222,7 @@
         "message": "禁用"
     },
     "noData": {
-        "message": "還沒聞到味兒~"
+        "message": "暫無資料～"
     },
     "regularFilterPlaceholder": {
         "message": "正規篩選 匹配資源url 回車確認"
@@ -842,6 +842,12 @@
     },
     "downloadComplete": {
         "message": "下載完成"
+    },
+    "alreadyDownloaded": {
+        "message": "該影片已下載過"
+    },
+    "downloadExists": {
+        "message": "該影片已在下載列表中"
     },
     "retryingDownload": {
         "message": "正在重新下載"

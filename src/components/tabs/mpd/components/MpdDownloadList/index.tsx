@@ -96,7 +96,12 @@ export function MpdDownloadList() {
     error
   } = useMpdStore();
   const selectedCount = tracks.filter(t => t.selected).length;
-  const isBusy = downloadState === "downloading" || downloadState === "merging";
+  // 下载中/合并中/排队中均视为忙碌：排队时也允许点击「停止」取消排队
+  const isBusy =
+    downloadState === "downloading" ||
+    downloadState === "merging" ||
+    downloadState === "queued";
+  const isQueued = downloadState === "queued";
 
   return (
     <div className="block">
@@ -115,7 +120,9 @@ export function MpdDownloadList() {
           </button>
         )}
         <span style={{ fontSize: 12, color: "#666" }}>
-          {selectedCount}/{tracks.length} {i18n.selected || "selected"}
+          {isQueued
+            ? i18n.queued || "排队中"
+            : `${selectedCount}/${tracks.length} ${i18n.selected || "selected"}`}
         </span>
       </div>
 

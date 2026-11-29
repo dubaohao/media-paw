@@ -843,6 +843,12 @@
     "downloadComplete": {
         "message": "Download Complete"
     },
+    "alreadyDownloaded": {
+        "message": "This video has already been downloaded"
+    },
+    "downloadExists": {
+        "message": "This video is already in the download list"
+    },
     "retryingDownload": {
         "message": "Retrying Download"
     },

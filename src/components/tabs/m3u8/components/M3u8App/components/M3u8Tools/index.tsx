@@ -19,6 +19,7 @@ export function M3u8Tools() {
     startDownload,
     retryAllErrors,
     forceMerge,
+    buffersAvailable,
     downloadState,
     playlist,
     segments,
@@ -45,8 +46,8 @@ export function M3u8Tools() {
           {i18n.mergeDownloads}
         </button>
 
-        {/* 重下失败项：存在失败分片且合并流程未启动时显示 */}
-        {errorCount > 0 && !mergeStarted && (
+        {/* 重下失败项：存在失败分片、合并流程未启动且缓冲仍在（失败后缓冲会被释放）时显示 */}
+        {errorCount > 0 && !mergeStarted && buffersAvailable && (
           <button
             id="retryErrors"
             className="button2"
@@ -56,8 +57,8 @@ export function M3u8Tools() {
           </button>
         )}
 
-        {/* 跳过失败并合并：有成功分片且非流式（流式无完整 buffer 无法跳过合并） */}
-        {errorCount > 0 && !mergeStarted && progress.success > 0 && !options.streamSaver && (
+        {/* 跳过失败并合并：有成功分片、缓冲仍在且非流式（流式无完整 buffer 无法跳过合并） */}
+        {errorCount > 0 && !mergeStarted && progress.success > 0 && !options.streamSaver && buffersAvailable && (
           <button
             id="forceMerge"
             className="button2"

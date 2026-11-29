@@ -369,14 +369,22 @@ export function parseMpdContent(
  * @param track 轨道对象
  * @param onProgress 进度回调 (0-100)
  * @param requestId 进度上报用 requestId
+ * @param signal 中断信号：abort 后立即中止进行中的 fetch，并抛出 AbortError
  * @returns 合并后的 Blob（含 init 分片）
  */
 export async function downloadTrack(
   manifest: any,
   track: MpdTrack,
   onProgress?: (percent: number) => void,
-  requestId?: string
+  requestId?: string,
+  signal?: AbortSignal
 ): Promise<Blob> {
+  /** 已中断则抛出 AbortError（fetch 也会因同一 signal 立即失败） */
+  const throwIfAborted = () => {
+    if (signal?.aborted) {
+      throw new DOMException("下载已停止", "AbortError");
+    }
+  };
   const playlist = getTrackPlaylist(manifest, track.type, track.id);
   if (!playlist?.segments?.length) {
     throw new Error("轨道无分片");
@@ -387,13 +395,16 @@ export async function downloadTrack(
   // 先下 init 分片（#EXT-X-MAP）
   const initUri = segments[0]?.map?.resolvedUri;
   if (initUri) {
-    const initResp = await fetch(initUri);
+    throwIfAborted();
+    const initResp = await fetch(initUri, { signal });
     chunks.push(await initResp.arrayBuffer());
   }
   // 顺序下载每个分片（并发易触发站点限流，沿用串行）
   let done = 0;
   for (const seg of segments) {
-    const resp = await fetch(seg.resolvedUri);
+    // 每个分片开始前检查：停止后不再发起新请求
+    throwIfAborted();
+    const resp = await fetch(seg.resolvedUri, { signal });
     chunks.push(await resp.arrayBuffer());
     done++;
     const percent = Math.min(100, Math.floor((done / total) * 100));
@@ -407,6 +418,7 @@ export async function downloadTrack(
       });
     }
   }
+  throwIfAborted();
   return new Blob(chunks);
 }
 

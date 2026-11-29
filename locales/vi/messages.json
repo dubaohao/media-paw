@@ -843,6 +843,12 @@
     "downloadComplete": {
         "message": "Tải xuống hoàn tất"
     },
+    "alreadyDownloaded": {
+        "message": "Video này đã được tải xuống"
+    },
+    "downloadExists": {
+        "message": "Video này đã có trong danh sách tải xuống"
+    },
     "retryingDownload": {
         "message": "Đang thử lại tải xuống"
     },

@@ -843,6 +843,12 @@
     "downloadComplete": {
         "message": "İndirme Tamamlandı"
     },
+    "alreadyDownloaded": {
+        "message": "Bu video zaten indirildi"
+    },
+    "downloadExists": {
+        "message": "Bu video zaten indirme listesinde"
+    },
     "retryingDownload": {
         "message": "İndirme Yeniden Deneniyor"
     },

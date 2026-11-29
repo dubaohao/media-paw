@@ -923,7 +923,7 @@ export class M3u8Downloader {
   transcode: ((buffer: ArrayBuffer, fragment: Fragment) => Promise<ArrayBuffer>) | null;
   index: number;
   buffer: ArrayBuffer[];
-  state: "waiting" | "running" | "done" | "abort" | "pause";
+  state: "waiting" | "running" | "done" | "error" | "abort" | "pause";
   /** 已成功完成的分片集合（暂停/继续场景判定未完成分片，buffer 会被 sequentialPush 清空不可依赖） */
   completedSet: Set<Fragment>;
   success: number;
@@ -1140,7 +1140,8 @@ export class M3u8Downloader {
     if (this.state === "abort" || this.state === "pause") {
       return;
     }
-    const directDownload = !!fragment;
+    // 注意：不能用 !!fragment 判断，索引 0 是 falsy，会被误判成「主循环领取」
+    const directDownload = fragment !== null && fragment !== undefined;
     if (!directDownload) {
       // 主循环领取：跳过已成功完成的分片（暂停后继续场景，index 之前可能残留已完成分片）
       while (this.fragments[this.index] && this.completedSet.has(this.fragments[this.index])) {
@@ -1259,6 +1260,15 @@ export class M3u8Downloader {
         this.running--;
         if (!directDownload && this.index < this.fragments.length) {
           this.downloader();
+        } else if (
+          this.running === 0 &&
+          this.index >= this.fragments.length &&
+          this.errorList.size > 0
+        ) {
+          // 全部分片到达终态但存在失败分片：allCompleted 不会触发（success < total），
+          // 需要任务级失败终态事件，否则任务会永久卡在 downloading、长期占用并发额度
+          this.state = "error";
+          this.emit("finishWithError", this.errorList, this.success, this.fragments.length);
         }
       });
   }
@@ -1655,9 +1665,12 @@ export function apiDownload(
   /** 落盘终态回调：complete → (true)；中断/发起失败 → (false, 原因)。不静默吞任何失败 */
   onSettled?: (ok: boolean, error?: string) => void
 ): void {
+  // 合并结果通过 object URL 交给浏览器下载；下载结束（完成/中断）必须 revoke，
+  // 否则整份文件的 Blob 会被 URL 一直引用，页面不关就一直占着内存
+  const objectUrl = URL.createObjectURL(fileBlob);
   chrome.downloads.download(
     {
-      url: URL.createObjectURL(fileBlob),
+      url: objectUrl,
       filename: fileName + "." + ext,
       saveAs: options.saveAs
     },
@@ -1674,6 +1687,8 @@ export function apiDownload(
           }
           settled = true;
           chrome.downloads.onChanged.removeListener(onComplete);
+          // 落盘结束，释放 Blob（分片 ArrayBuffer 由调用方 destroy 释放）
+          try { URL.revokeObjectURL(objectUrl); } catch { /* ignore */ }
           broadcastProgress({ type: "complete", requestId });
           onSettled?.(ok, error);
           if (ok && options.autoClose) {
@@ -1711,9 +1726,12 @@ export function apiDownload(
       } else if (
         chrome.runtime?.lastError?.message === "Invalid filename"
       ) {
+        // 文件名非法：先释放本次 object URL，再用清洗后的文件名重试
+        try { URL.revokeObjectURL(objectUrl); } catch { /* ignore */ }
         apiDownload(fileBlob, stringModify(fileName), ext, options, requestId, onSettled);
       } else {
         // 其余失败（用户取消保存对话框 / 浏览器拒绝等）不再静默吞掉，如实上抛
+        try { URL.revokeObjectURL(objectUrl); } catch { /* ignore */ }
         onSettled?.(false, chrome.runtime?.lastError?.message || "保存发起失败");
       }
     }

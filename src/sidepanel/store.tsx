@@ -29,16 +29,13 @@ import {
   isPlayable
 } from "~components/shared/format"
 import { sendMessage, tabSendMessage } from "~components/shared/api"
-import { catDownload, downloadIdMap } from "~components/shared/actions"
 import { showTips } from "~components/shared/toast-bus"
 
 interface StoreValue {
   ready: boolean
   sideMode: boolean
+  /** 当前标签页嗅探到的资源（侧边栏只展示当前页，其他页不参与展示与操作） */
   current: Map<string, MediaResource>
-  other: Map<string, MediaResource>
-  otherLoaded: boolean
-  loadOther: () => void
   refreshCurrent: () => void
   keys: { key: string; hex: string }[]
   progress: Map<string, ProgressState>
@@ -51,22 +48,20 @@ interface StoreValue {
   clearFilter: () => void
   checkboxState: boolean
   setCheckedAll: (checked: boolean | "invert") => void
-  toggleCheck: (rid: string, group: boolean) => void
-  toggleExpand: (rid: string, group: boolean) => void
+  toggleCheck: (rid: string) => void
+  toggleExpand: (rid: string) => void
   setExpandAll: (mode: "all" | "play" | "checked" | "fold") => void
-  applyTitle: (rid: string, group: boolean, title: string) => void
-  /** 获取全部勾选资源（当前页+其他页合并） */
+  applyTitle: (rid: string, title: string) => void
+  /** 获取全部勾选资源（仅当前页） */
   getChecked: () => MediaResource[]
-  /** 清空当前页分组数据（脚本注入 autoClearMode 场景使用） */
+  /** 清空当前页数据（脚本注入 autoClearMode 场景使用） */
   clearGroup: () => void
-  /** 清空全部数据（当前页+其他页，同步清除 background 缓存） */
-  clearAll: () => void
-  /** 扩展名 solo 筛选：仅显示 targets 集合（null=恢复全部），作用于两组 */
+  /** 扩展名 solo 筛选：仅显示 targets 集合（null=恢复全部） */
   soloExts: (targets: string[] | null) => void
   /** 当前 solo 的目标扩展名集合（null=全部模式，由 soloExts/clearFilter 维护） */
   soloTargets: string[] | null
   /** 删除单条资源（前端列表 + background 缓存） */
-  removeMedia: (rid: string, isCurrent: boolean) => void
+  removeMedia: (rid: string) => void
   /** 手动同步：重新从 background 拉全量 cacheData 强制对账（两端数据不一致时兜底） */
   syncData: () => void
   blockedSite: boolean
@@ -134,8 +129,11 @@ function normalize(data: MediaResource, checked: boolean): MediaResource {
     data.parsing = "json"
   }
   data.isPlay = isPlayable(data)
-  // 下载中/合并中的记录不可勾选：强制未选中，避免批量下载重复发起
-  const busy = data.state === "downloading" || data.state === "merging"
+  // 下载中/合并中/排队中的记录不可勾选：强制未选中，避免批量下载重复发起
+  const busy =
+    data.state === "downloading" ||
+    data.state === "merging" ||
+    data.state === "queued"
   data.checked = busy ? false : checked
   data.expanded = false
   // 页面 DOM 通过 getter 暴露给文件名模板（find 选择器函数）
@@ -156,10 +154,6 @@ export function MediaStoreProvider(props: {
   const [current, setCurrent] = useState<Map<string, MediaResource>>(
     () => new Map()
   )
-  const [other, setOther] = useState<Map<string, MediaResource>>(
-    () => new Map()
-  )
-  const [otherLoaded, setOtherLoaded] = useState(false)
   const [keys, setKeys] = useState<{ key: string; hex: string }[]>([])
   const [progress, setProgress] = useState<Map<string, ProgressState>>(
     () => new Map()
@@ -182,20 +176,13 @@ export function MediaStoreProvider(props: {
 
   /** 工作副本：事件回调中同步读写最新数据，避免 setState 异步链与 updater 副作用 */
   const currentWork = useRef<Map<string, MediaResource>>(new Map())
-  const otherWork = useRef<Map<string, MediaResource>>(new Map())
   /** 提交新的当前页 Map（同时更新工作副本与渲染状态） */
   const commitCurrent = useCallback((next: Map<string, MediaResource>) => {
     currentWork.current = next
     setCurrent(next)
   }, [])
-  /** 提交新的其他页 Map */
-  const commitOther = useCallback((next: Map<string, MediaResource>) => {
-    otherWork.current = next
-    setOther(next)
-  }, [])
 
   const currentRef = currentWork
-  const otherRef = otherWork
   const filterRef = useRef(filterExt)
   filterRef.current = filterExt
   const duplicateRef = useRef(duplicateSet)
@@ -204,8 +191,6 @@ export function MediaStoreProvider(props: {
   regexRef.current = regex
   const checkboxRef = useRef(checkboxState)
   checkboxRef.current = checkboxState
-  /** 已上报过 downloading 状态的 requestId 集合（避免进度回调重复回写） */
-  const stateSentRef = useRef<Set<string>>(new Set())
 
   /** 按当前筛选条件计算资源是否隐藏 */
   const computeHidden = useCallback((data: MediaResource): boolean => {
@@ -281,117 +266,88 @@ export function MediaStoreProvider(props: {
 
   /** 添加单条资源并提交渲染（sidepanelAddData 实时推送） */
   const addMedia = useCallback(
-    (raw: MediaResource, isCurrent: boolean): boolean => {
-      const work = isCurrent ? currentWork.current : otherWork.current
-      const next = new Map(work)
+    (raw: MediaResource): boolean => {
+      const next = new Map(currentWork.current)
       const data = writeMedia(raw, next)
       if (!data) { return false }
-      if (isCurrent) { commitCurrent(next) } else { commitOther(next) }
+      commitCurrent(next)
       return true
     },
-    [commitCurrent, commitOther, writeMedia]
+    [commitCurrent, writeMedia]
   )
 
-  /** 批量添加资源，仅一次提交渲染（初始加载/其他页懒加载） */
+  /** 批量添加资源，仅一次提交渲染（初始加载/刷新补拉） */
   const addMediaList = useCallback(
-    (list: MediaResource[], isCurrent: boolean) => {
-      const work = isCurrent ? currentWork.current : otherWork.current
-      const next = new Map(work)
+    (list: MediaResource[]) => {
+      const next = new Map(currentWork.current)
       let changed = false
       for (const raw of list) {
         if (writeMedia(raw, next)) { changed = true }
       }
       if (!changed) { return }
-      if (isCurrent) { commitCurrent(next) } else { commitOther(next) }
+      commitCurrent(next)
     },
-    [commitCurrent, commitOther, writeMedia]
+    [commitCurrent, writeMedia]
   )
 
   /**
-   * 全量对账：以 background cacheData（storage.session 的 MediaData，唯一权威数据源）为准。
+   * 当前页对账：以 background cacheData（storage.local 的 MediaData，唯一权威数据源）为准。
    * 触发时机：cacheDataReady 广播、storage.onChanged（background 每次 save 即一次全量推送）。
-   * 补缺失资源（writeMedia 自带去重）；已有资源的标题/锁定字段以 background 为准重新规范化；
-   * 保留本地交互状态（勾选/展开）；
-   * key 消失检测：oldData 存在而 allData 中整体消失的 tab，同步删除本地该 tab 的全部资源
-   * （清空/清理场景）；仅 key 整体消失才删，避免「超 99 条不持久化的不完整副本」误删本地资源；
-   * 其余情况仍不删除本地多余项
+   * 只取本 tabId 的数据：补缺失资源（writeMedia 自带去重），已有资源的标题/锁定字段以 background 为准；
+   * 保留本地交互状态（勾选/展开）；本 tab 数据整体消失（清空/清理）时清空本地列表；
+   * 其余 tab 的数据一律忽略，侧边栏不再承载跨页资源
    */
   const reconcileAll = useCallback((allData?: any, oldData?: any) => {
-    /** 用全量数据对账当前页与其他页两个分组 */
+    /** 只对账当前标签页的数据（侧边栏不再展示其他页资源） */
     const applyAll = (all: any) => {
       if (!all) { return }
-      /** 从 oldValue 对比 newValue 找出整体消失的 tab id 集合 */
-      let vanished: Set<number> | null = null
-      if (oldData) {
-        for (const key of Object.keys(oldData)) {
-          if (Array.isArray(oldData[key]) && !Array.isArray(all[key])) {
-            (vanished ??= new Set()).add(Number(key))
+      const list: any[] = Array.isArray(all[String(tabId)]) ? all[String(tabId)] : []
+      /** 本 tab 的数据整体消失（清空/清理）：直接清空本地列表 */
+      if (oldData && Array.isArray(oldData[String(tabId)]) && !Array.isArray(all[String(tabId)])) {
+        if (currentWork.current.size > 0) { commitCurrent(new Map()) }
+        return
+      }
+      const next = new Map(currentWork.current)
+      let changed = false
+      for (const raw of list) {
+        if (!raw || raw.requestId == null) { continue }
+        const rid = String(raw.requestId)
+        const exist = next.get(rid)
+        if (!exist) {
+          if (writeMedia(raw, next)) { changed = true }
+          continue
+        }
+        // 记录下载状态以 background 为准：done → 从列表移除（待办队列语义）；其余状态（error 等）写回
+        if ((raw as any).state !== (exist as any).state) {
+          if ((raw as any).state === "done") {
+            next.delete(rid)
+          } else {
+            next.set(rid, { ...exist, state: (raw as any).state })
           }
+          changed = true
+          continue
+        }
+        // 已有：标题或锁定状态以 background 为准（用户行内改名会先写回 background，不冲突）
+        if (exist._title !== raw.title || !!exist.titleLocked !== !!raw.titleLocked) {
+          const merged = normalize({ ...raw }, exist.checked ?? false)
+          merged.checked = exist.checked
+          merged.expanded = exist.expanded
+          merged.hidden = computeHidden(merged)
+          if (merged.hidden) { merged.checked = false }
+          next.set(rid, merged)
+          changed = true
         }
       }
-      /** 对单个分组执行对账，返回有变更时的新 Map */
-      const mergeInto = (work: Map<string, MediaResource>, isCurrent: boolean) => {
-        const next = new Map(work)
-        let changed = false
-        // 删除已消失 tab 的全部资源（Map 遍历中 delete 是安全的）
-        if (vanished?.size) {
-          for (const [rid, item] of next) {
-            if (vanished.has(item.tabId)) {
-              next.delete(rid)
-              changed = true
-            }
-          }
-        }
-        for (const key of Object.keys(all)) {
-          const list = all[key]
-          if (!Array.isArray(list)) { continue }
-          const belong = key == String(tabId)
-          if (belong !== isCurrent) { continue }
-          for (const raw of list) {
-            if (!raw || raw.requestId == null) { continue }
-            const rid = String(raw.requestId)
-            const exist = next.get(rid)
-            if (!exist) {
-              if (writeMedia(raw, next)) { changed = true }
-              continue
-            }
-            // 记录下载状态以 background 为准：done → 从列表移除（待办队列语义）；其余状态（error 等）写回
-            if ((raw as any).state !== (exist as any).state) {
-              if ((raw as any).state === "done") {
-                next.delete(rid)
-              } else {
-                next.set(rid, { ...exist, state: (raw as any).state })
-              }
-              changed = true
-              continue
-            }
-            // 已有：标题或锁定状态以 background 为准（用户行内改名会先写回 background，不冲突）
-            if (exist._title !== raw.title || !!exist.titleLocked !== !!raw.titleLocked) {
-              const merged = normalize({ ...raw }, exist.checked ?? false)
-              merged.checked = exist.checked
-              merged.expanded = exist.expanded
-              merged.hidden = computeHidden(merged)
-              if (merged.hidden) { merged.checked = false }
-              next.set(rid, merged)
-              changed = true
-            }
-          }
-        }
-        return changed ? next : null
-      }
-      const nextCurrent = mergeInto(currentWork.current, true)
-      if (nextCurrent) { commitCurrent(nextCurrent) }
-      const nextOther = mergeInto(otherWork.current, false)
-      if (nextOther) { commitOther(nextOther) }
+      if (changed) { commitCurrent(next) }
     }
     if (allData) { applyAll(allData); return }
     sendMessage({ Message: "getAllData" }).then(applyAll)
-  }, [tabId, writeMedia, computeHidden, commitCurrent, commitOther])
+  }, [tabId, writeMedia, computeHidden, commitCurrent])
 
   /** 订阅 storage 的 MediaData 变更：background 每次 save 都是一次全量推送，
-   *  所有 tab 的侧边栏实例同时对账，保证任意 tab 下看到的列表与唯一数据源一致 */
+   *  每个侧边栏只对账自己 tabId 的数据，保证列表与唯一数据源一致 */
   useEffect(() => {
-    const areaName = chrome.storage.session ? "session" : "local"
+    const areaName = "local"
     const onStorage = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
       if (area !== areaName || !changes.MediaData) { return }
       const keys = Object.keys(changes.MediaData.newValue ?? {})
@@ -414,7 +370,7 @@ export function MediaStoreProvider(props: {
         setSkipped(true)
         return
       }
-      addMediaList(data, true)
+      addMediaList(data)
     })
     sendMessage({ Message: "damnUrlHas" }).then((response: boolean) => {
       if (response && G.damn) { setBlockedSite(true) }
@@ -469,33 +425,26 @@ export function MediaStoreProvider(props: {
         }
         const nextCurrent = dropFrom(currentWork.current)
         if (nextCurrent) { commitCurrent(nextCurrent) }
-        const nextOther = dropFrom(otherWork.current)
-        if (nextOther) { commitOther(nextOther) }
         return
       }
       // 下载状态同步（background 广播）：done → 从列表移除（待办队列语义）；其余状态写回记录（error 标红）
       if (msg.Message == "mediaStateChanged" && msg.requestId != null) {
         const rid = String(msg.requestId)
-        const applyState = (
-          work: Map<string, MediaResource>,
-          commit: (m: Map<string, MediaResource>) => void
-        ) => {
-          if (!work.has(rid)) { return }
+        const work = currentWork.current
+        if (work.has(rid)) {
           const next = new Map(work)
           if (msg.state === "done") {
             next.delete(rid)
-          } else if (msg.state === "downloading" || msg.state === "merging") {
+          } else if (msg.state === "downloading" || msg.state === "merging" || msg.state === "queued") {
             const item = next.get(rid)!
-            // 状态变为进行中时同步取消勾选，防止批量下载重复发起
+            // 状态变为进行中/排队中时同步取消勾选，防止批量下载重复发起
             next.set(rid, { ...item, state: msg.state, checked: false })
           } else {
             const item = next.get(rid)!
             next.set(rid, { ...item, state: msg.state })
           }
-          commit(next)
+          commitCurrent(next)
         }
-        applyState(currentWork.current, commitCurrent)
-        applyState(otherWork.current, commitOther)
         return
       }
       if (msg.Message == "downloadProgress" && msg.requestId) {
@@ -533,24 +482,26 @@ export function MediaStoreProvider(props: {
               ? "merging"
               : msg.type === "saving"
                 ? "saving"
-                : msg.type === "paused"
-                  ? "paused"
-                  : msg.type === "resumed" || msg.type === "downloading"
-                    ? "downloading"
-                    : msg.type === "complete"
-                      ? "complete"
-                      : msg.type === "stopped"
-                        ? undefined
-                        : state.phase
+                : msg.type === "queued"
+                  ? "queued"
+                  : msg.type === "paused"
+                    ? "paused"
+                    : msg.type === "resumed" || msg.type === "downloading"
+                      ? "downloading"
+                      : msg.type === "complete"
+                        ? "complete"
+                        : msg.type === "stopped"
+                          ? undefined
+                          : state.phase
           next.set(msg.requestId, { ...state })
           return next
         })
         return
       }
-      // 任意 tab 发生页面导航：冻结当前页与其他页列表里属于该 tab 的旧资源标题，
+      // 本页发生页面导航：冻结当前列表里属于该 tab 的旧资源标题，
       // 之后新页面标题上报（pageTitleUpdated）不会再改动它们
       if (msg.Message == "pageNavReset" && msg.tabId != null) {
-        /** 冻结指定分组中属于该 tab 且未锁定的资源，返回是否有变更 */
+        /** 冻结属于该 tab 且未锁定的资源，返回是否有变更 */
         const freezeGroup = (work: Map<string, MediaResource>) => {
           const next = new Map(work)
           let changed = false
@@ -564,8 +515,6 @@ export function MediaStoreProvider(props: {
         }
         const nextCurrent = freezeGroup(currentWork.current)
         if (nextCurrent) { commitCurrent(nextCurrent) }
-        const nextOther = freezeGroup(otherWork.current)
-        if (nextOther) { commitOther(nextOther) }
         return
       }
       if (msg.Message == "pageTitleUpdated" && msg.tabId != null && msg.title) {
@@ -573,7 +522,6 @@ export function MediaStoreProvider(props: {
         // 规则标题自动应用一次后即锁定，导航到新页面不再覆盖旧视频名称；
         // force（用户重存名称规则）只刷新与规则所在页面同 URL 的资源。
         // fallback（标签标题兜底回填）不锁定，规则标题后到达仍可覆盖。
-        // 当前页与其他页分组都按消息中的 tabId 匹配更新（其他页是快照，不回填会永远停留在旧标题）
         const applyTitle = (work: Map<string, MediaResource>) => {
           const next = new Map(work)
           let changed = false
@@ -601,12 +549,10 @@ export function MediaStoreProvider(props: {
         }
         const nextCurrent = applyTitle(currentWork.current)
         if (nextCurrent) { commitCurrent(nextCurrent) }
-        const nextOther = applyTitle(otherWork.current)
-        if (nextOther) { commitOther(nextOther) }
         return
       }
       if (msg.Message == "titlePicked" && msg.requestId && msg.title) {
-        /** 在指定分组中应用选取标题，返回是否命中 */
+        /** 应用选取标题，返回是否命中 */
         const applyTo = (prev: Map<string, MediaResource>) => {
           const item = prev.get(msg.requestId)
           if (!item) { return null }
@@ -628,20 +574,17 @@ export function MediaStoreProvider(props: {
         }
         const nextCurrent = applyTo(currentWork.current)
         if (nextCurrent) { commitCurrent(nextCurrent) }
-        const nextOther = applyTo(otherWork.current)
-        if (nextOther) { commitOther(nextOther) }
         showTips(i18n.hasSent || "已选取", 800)
         return
       }
       if (!msg.Message || !msg.data) { return }
       if (msg.Message == "sidepanelAddData") {
-        const isCurrent = msg.data.tabId == tabId
-        // 其他页数据未展开时不构建（原版行为：仅在已加载时追加）
-        if (!isCurrent && !otherLoaded) {
+        // 侧边栏只承载当前页：其他标签页的嗅探结果直接忽略
+        if (msg.data.tabId != tabId) {
           sendResponse("OK")
           return true
         }
-        addMedia(msg.data, isCurrent)
+        addMedia(msg.data)
         sendResponse("OK")
         return true
       }
@@ -664,79 +607,7 @@ export function MediaStoreProvider(props: {
     }
     chrome.runtime.onMessage.addListener(listener)
     return () => chrome.runtime.onMessage.removeListener(listener)
-  }, [tabId, addMedia, otherLoaded, reconcileAll])
-
-  /** 普通下载进度 + 服务器错误降级猫抓下载器 */
-  useEffect(() => {
-    if (!chrome.downloads?.onChanged) { return }
-    const errorList = [
-      "SERVER_BAD_CONTENT", "SERVER_UNAUTHORIZED", "SERVER_FORBIDDEN",
-      "SERVER_UNREACHABLE", "SERVER_CROSS_ORIGIN_REDIRECT",
-      "SERVER_FAILED", "NETWORK_FAILED"
-    ]
-    const listener = (item: chrome.downloads.OnChangedDownloadDeltaType) => {
-      const data = downloadIdMap.get(item.id)
-      if (data) {
-        const received = item.bytesReceived?.current ?? 0
-        const total = item.totalBytes?.current ?? 0
-        const state = item.state?.current
-        // 下载状态回写 background（持久化到记录，驱动待办队列过滤与多端同步）
-        if (data.tabId != null && data.requestId != null) {
-          if (state === "complete") {
-            sendMessage({ Message: "mediaStateChange", tabId: data.tabId, requestId: data.requestId, state: "done" })
-          } else if (state === "interrupted") {
-            sendMessage({ Message: "mediaStateChange", tabId: data.tabId, requestId: data.requestId, state: "error" })
-          } else if (!stateSentRef.current.has(data.requestId)) {
-            // 首次见到该任务的进度回调 → 标记下载中
-            stateSentRef.current.add(data.requestId)
-            sendMessage({ Message: "mediaStateChange", tabId: data.tabId, requestId: data.requestId, state: "downloading" })
-          }
-        }
-        setProgress(prev => {
-          const cur =
-            prev.get(data.requestId) ??
-            ({ success: 0, total: 1, errors: [], percent: 0 } as ProgressState)
-          const next = new Map(prev)
-          const updated: ProgressState = { ...cur }
-          if (state === "complete") {
-            updated.percent = 100
-            updated.phase = "complete"
-          } else if (state === "interrupted") {
-            updated.phase = "error"
-          } else if (total > 0) {
-            updated.received = received
-            updated.totalBytes = total
-            updated.percent = Math.min(100, Math.round((received / total) * 100))
-          } else {
-            updated.received = received
-          }
-          next.set(data.requestId, updated)
-          return next
-        })
-      }
-      if (item.error && errorList.includes(item.error.current) && data) {
-        catDownload(data)
-        downloadIdMap.delete(item.id)
-      }
-    }
-    chrome.downloads.onChanged.addListener(listener)
-    return () => chrome.downloads.onChanged.removeListener(listener)
-  }, [])
-
-  /** 懒加载其他标签页资源（仅拉取一次） */
-  const loadOther = useCallback(() => {
-    if (otherLoaded) { return }
-    setOtherLoaded(true)
-    sendMessage({ Message: "getAllData" }).then((data: any) => {
-      if (!data) { return }
-      const list: MediaResource[] = []
-      for (const key of Object.keys(data)) {
-        if (key == String(tabId)) { continue }
-        list.push(...data[key])
-      }
-      addMediaList(list, false)
-    })
-  }, [addMediaList, otherLoaded, tabId])
+  }, [tabId, addMedia, reconcileAll])
 
   /** 切回资源 Tab 时补拉当前页新增数据 */
   const refreshCurrent = useCallback(() => {
@@ -745,23 +616,22 @@ export function MediaStoreProvider(props: {
       const fresh = data.filter(
         (item: MediaResource) => !currentWork.current.has(item.requestId)
       )
-      if (fresh.length) { addMediaList(fresh, true) }
+      if (fresh.length) { addMediaList(fresh) }
     })
   }, [addMediaList, tabId])
 
-  /** 勾选/取消单行（下载中/合并中的记录禁用勾选，避免批量下载重复发起） */
-  const toggleCheck = useCallback((rid: string, isCurrent: boolean) => {
-    const work = isCurrent ? currentWork.current : otherWork.current
-    const item = work.get(rid)
+  /** 勾选/取消单行（下载中/合并中/排队中的记录禁用勾选，避免批量下载重复发起） */
+  const toggleCheck = useCallback((rid: string) => {
+    const item = currentWork.current.get(rid)
     if (!item) { return }
-    if (item.state === "downloading" || item.state === "merging") { return }
-    const next = new Map(work)
+    if (item.state === "downloading" || item.state === "merging" || item.state === "queued") { return }
+    const next = new Map(currentWork.current)
     next.set(rid, { ...item, checked: !item.checked })
-    if (isCurrent) { commitCurrent(next) } else { commitOther(next) }
-  }, [commitCurrent, commitOther])
+    commitCurrent(next)
+  }, [commitCurrent])
 
   /**
-   * 全选/取消/反选（合并展示后作用于当前页+其他页全部可见资源）
+   * 全选/取消/反选（作用于当前页全部可见资源）
    */
   const setCheckedAll = useCallback(
     (checked: boolean | "invert") => {
@@ -769,8 +639,8 @@ export function MediaStoreProvider(props: {
         const next = new Map(work)
         for (const [rid, item] of next) {
           if (item.hidden) { continue }
-          // 下载中/合并中的记录不参与批量勾选
-          if (item.state === "downloading" || item.state === "merging") { continue }
+          // 下载中/合并中/排队中的记录不参与批量勾选
+          if (item.state === "downloading" || item.state === "merging" || item.state === "queued") { continue }
           next.set(rid, {
             ...item,
             checked: checked === "invert" ? !item.checked : checked
@@ -779,23 +649,21 @@ export function MediaStoreProvider(props: {
         return next
       }
       commitCurrent(build(currentWork.current))
-      commitOther(build(otherWork.current))
       setCheckboxState(prev => (checked === "invert" ? !prev : checked))
     },
-    [commitCurrent, commitOther]
+    [commitCurrent]
   )
 
   /** 展开/折叠单行详情 */
-  const toggleExpand = useCallback((rid: string, isCurrent: boolean) => {
-    const work = isCurrent ? currentWork.current : otherWork.current
-    const item = work.get(rid)
+  const toggleExpand = useCallback((rid: string) => {
+    const item = currentWork.current.get(rid)
     if (!item) { return }
-    const next = new Map(work)
+    const next = new Map(currentWork.current)
     next.set(rid, { ...item, expanded: !item.expanded })
-    if (isCurrent) { commitCurrent(next) } else { commitOther(next) }
-  }, [commitCurrent, commitOther])
+    commitCurrent(next)
+  }, [commitCurrent])
 
-  /** 批量展开/折叠：all 全部、play 可播放、checked 已勾选、fold 全部收起（作用于两组） */
+  /** 批量展开/折叠：all 全部、play 可播放、checked 已勾选、fold 全部收起 */
   const setExpandAll = useCallback(
     (mode: "all" | "play" | "checked" | "fold") => {
       const build = (prev: Map<string, MediaResource>) => {
@@ -814,17 +682,15 @@ export function MediaStoreProvider(props: {
         return next
       }
       commitCurrent(build(currentWork.current))
-      commitOther(build(otherWork.current))
     },
-    [commitCurrent, commitOther]
+    [commitCurrent]
   )
 
   /** 应用编辑/选取得到的新标题，重算文件名 */
   const applyTitle = useCallback(
-    (rid: string, isCurrent: boolean, newTitle: string) => {
+    (rid: string, newTitle: string) => {
       if (!newTitle) { return }
-      const work = isCurrent ? currentWork.current : otherWork.current
-      const item = work.get(rid)
+      const item = currentWork.current.get(rid)
       if (!item) { return }
       const updated = { ...item }
       updated._title = newTitle
@@ -839,23 +705,25 @@ export function MediaStoreProvider(props: {
       // 用户手动命名：覆盖任何已有值并锁定，后续自动标题更新不再改动
       updated.titleLocked = true
       updated.updateTime = Date.now()
-      const next = new Map(work)
+      const next = new Map(currentWork.current)
       next.set(rid, updated)
-      if (isCurrent) { commitCurrent(next) } else { commitOther(next) }
+      commitCurrent(next)
       // 写回 background 缓存（同一份数据源）：复用 titlePicked 语义，SW 重启/其他侧边栏对账后改名不丢失
       sendMessage({ Message: "titlePicked", requestId: rid, title: newTitle }).catch(() => { })
     },
-    [commitCurrent, commitOther]
+    [commitCurrent]
   )
 
-  /** 获取全部勾选资源（当前页+其他页合并；busy 记录强制排除，防止重复下载） */
+  /** 获取全部勾选资源（busy 记录强制排除，防止重复下载） */
   const getChecked = useCallback((): MediaResource[] => {
     const list: MediaResource[] = []
     for (const item of currentRef.current.values()) {
-      if (item.checked && item.state !== "downloading" && item.state !== "merging") { list.push(item) }
-    }
-    for (const item of otherRef.current.values()) {
-      if (item.checked && item.state !== "downloading" && item.state !== "merging") { list.push(item) }
+      if (
+        item.checked &&
+        item.state !== "downloading" &&
+        item.state !== "merging" &&
+        item.state !== "queued"
+      ) { list.push(item) }
     }
     return list
   }, [])
@@ -883,8 +751,7 @@ export function MediaStoreProvider(props: {
       return next
     }
     commitCurrent(build(currentWork.current))
-    commitOther(build(otherWork.current))
-  }, [commitCurrent, commitOther])
+  }, [commitCurrent])
 
   /** 正则筛选（回车触发，空串清除并恢复勾选） */
   const applyRegex = useCallback((text: string) => {
@@ -919,17 +786,13 @@ export function MediaStoreProvider(props: {
       return next
     }
     commitCurrent(build(currentWork.current))
-    commitOther(build(otherWork.current))
-  }, [commitCurrent, commitOther])
+  }, [commitCurrent])
 
   /** 删除重复文件名：同名仅保留第一条 */
   const dedupe = useCallback(() => {
     const seen = new Set<string>()
     const dup = new Set<string>()
-    const all = [
-      ...currentWork.current.values(),
-      ...otherWork.current.values()
-    ]
+    const all = [...currentWork.current.values()]
     for (const item of all) {
       if (seen.has(item.name)) { dup.add(item.name) }
       seen.add(item.name)
@@ -946,8 +809,7 @@ export function MediaStoreProvider(props: {
       return next
     }
     commitCurrent(build(currentWork.current))
-    commitOther(build(otherWork.current))
-  }, [commitCurrent, commitOther])
+  }, [commitCurrent])
 
   /** 清除全部筛选条件（UI 重置按钮，恢复显示） */
   const clearFilter = useCallback(() => {
@@ -965,8 +827,7 @@ export function MediaStoreProvider(props: {
       return next
     }
     commitCurrent(build(currentWork.current))
-    commitOther(build(otherWork.current))
-  }, [commitCurrent, commitOther])
+  }, [commitCurrent])
 
   const [buttonState, setButtonState] = useState<Record<string, boolean>>({})
   /** 拉取工具箱按钮状态（模拟手机/自动下载/捕获脚本） */
@@ -980,21 +841,12 @@ export function MediaStoreProvider(props: {
     updateButton()
   }, [updateButton])
 
-  /** 清空当前页分组数据（脚本注入 autoClearMode 场景） */
+  /** 清空当前页数据（脚本注入 autoClearMode 场景 / 底栏清空按钮） */
   const clearGroup = useCallback(() => {
     sendMessage({ Message: "clearData", tabId, type: true })
     sendMessage({ Message: "ClearIcon", type: true, tabId })
     commitCurrent(new Map())
   }, [tabId, commitCurrent])
-
-  /** 清空全部数据（当前页+其他页），同步清除 background 两类缓存 */
-  const clearAll = useCallback(() => {
-    sendMessage({ Message: "clearData", tabId, type: true })
-    sendMessage({ Message: "clearData", tabId, type: false })
-    sendMessage({ Message: "ClearIcon", type: true, tabId })
-    commitCurrent(new Map())
-    commitOther(new Map())
-  }, [tabId, commitCurrent, commitOther])
 
   /**
    * 扩展名 solo 筛选：仅显示 targets 集合内的扩展名（null=恢复全部）
@@ -1008,9 +860,6 @@ export function MediaStoreProvider(props: {
       setSoloTargets(targets)
       const allExts = new Set<string>()
       for (const item of currentWork.current.values()) {
-        if (item.ext) { allExts.add(item.ext) }
-      }
-      for (const item of otherWork.current.values()) {
         if (item.ext) { allExts.add(item.ext) }
       }
       if (targets) {
@@ -1043,31 +892,26 @@ export function MediaStoreProvider(props: {
         return next
       }
       commitCurrent(build(currentWork.current))
-      commitOther(build(otherWork.current))
     },
-    [commitCurrent, commitOther]
+    [commitCurrent]
   )
 
   /** 删除单条资源：从前端列表移除并通知 background 清除缓存 */
-  const removeMedia = useCallback((rid: string, isCurrent: boolean) => {
-    const work = isCurrent ? currentWork.current : otherWork.current
-    const item = work.get(rid)
+  const removeMedia = useCallback((rid: string) => {
+    const item = currentWork.current.get(rid)
     if (!item) { return }
     // 通知 background 从 cacheData 中删除该条资源
     sendMessage({ Message: "deleteMedia", tabId: item.tabId, requestId: rid })
     // 从前端列表中移除
-    const next = new Map(work)
+    const next = new Map(currentWork.current)
     next.delete(rid)
-    if (isCurrent) { commitCurrent(next) } else { commitOther(next) }
-  }, [commitCurrent, commitOther])
+    commitCurrent(next)
+  }, [commitCurrent])
 
   const value: StoreValue = {
     ready: true,
     sideMode: tabId != null,
     current,
-    other,
-    otherLoaded,
-    loadOther,
     refreshCurrent,
     keys,
     progress,
@@ -1086,7 +930,6 @@ export function MediaStoreProvider(props: {
     applyTitle,
     getChecked,
     clearGroup,
-    clearAll,
     soloExts,
     soloTargets,
     removeMedia,
