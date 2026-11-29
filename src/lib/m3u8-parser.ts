@@ -1317,6 +1317,10 @@ export interface DownloadContext {
   taskId?: string;
   quantity?: number;
   isSendFfmpeg?: boolean;
+  /** 当前下载页的浏览器 tabId（ffmpeg 完成回执按它路由回本页） */
+  pageTabId?: number;
+  /** 本地任务 id：作为回执标识放进 ffmpeg 消息的 tabId 字段，页面关闭后由后台按它更新记录 */
+  localTaskId?: string;
 }
 
 /**
@@ -1541,7 +1545,9 @@ export function mergeTs(
   options: DownloadOptions,
   fileStream?: any,
   /** 落盘终态回调（仅本页直接保存路径；ffmpeg 接管路径不落此回调）：成功后才销毁 down 释放 buffer */
-  onSettled?: (ok: boolean, error?: string) => void
+  onSettled?: (ok: boolean, error?: string, downloadId?: number) => void,
+  /** ffmpeg 接管回调：文件已提交给 ffmpeg 页，但转码/落盘尚未结束，需等完成回执再标记完成 */
+  onHandoff?: () => void
 ): void {
   // 强制合并（跳过失败分片）场景：buffer 中失败/未下载分片为空洞，
   // Blob 会把空洞序列化成 "undefined" 字符串写入文件，必须先过滤
@@ -1580,9 +1586,10 @@ export function mergeTs(
 
   if (options.ffmpeg || ctx.ffmpegAction || ctx.isSendFfmpeg) {
     if (!G.isFirefox && fileBlob.size > G.chromeLimitSize) {
-      apiDownload(fileBlob, fileName, ext, options, requestId, (ok, error) => {
+      apiDownload(fileBlob, fileName, ext, options, requestId, (ok, error, id) => {
         if (ok) { down.destroy(); }
-        onSettled?.(ok, error);
+        // 透传 downloadId：与其他分支一致，调用方完成后可按 id 精确校验文件
+        onSettled?.(ok, error, id);
       });
       return;
     }
@@ -1613,7 +1620,9 @@ export function mergeTs(
       output: fileName,
       name: "memory" + new Date().getTime() + "." + ext,
       active: G.isMobile,
-      tabId: 0
+      // 回执标识：优先用任务 id（唯一、可持久化），ffmpeg 页会原样带回，
+      // 页面开着由下载页处理，页面关闭后由后台据此更新任务记录
+      tabId: ctx.localTaskId ?? ctx.pageTabId ?? 0
     };
     if (ctx.quantity) {
       data.quantity = ctx.quantity;
@@ -1622,28 +1631,27 @@ export function mergeTs(
       data.taskId = ctx.taskId;
     }
     chrome.runtime.sendMessage(data, function (response) {
-      // background 正常回 "ok"：ffmpeg 页面已接管，最终文件（mp4）由 ffmpeg 产出，
-      // 本页不再额外保存原始分片，否则会多出一个「xxx.mp4.ts」残留文件
+      // background 正常回 "ok"：ffmpeg 页面已接管。此时只是「已提交」，转码与落盘还在 ffmpeg 页进行，
+      // 不能立刻算完成；通过 onHandoff 交给调用方等待 ffmpeg 的完成回执。
       if (!chrome.runtime?.lastError && response === "ok") {
         down.destroy();
-        // 通知 sidepanel 下载流程结束（否则资源行会一直停在“合并中”）
-        broadcastProgress({ type: "complete", requestId });
-        // ffmpeg 已接管转码与落盘（终态由 ffmpeg 页保证），本页视为保存成功
-        onSettled?.(true);
+        // sidepanel 资源行显示「写入中」，避免一直停在「合并中」
+        broadcastProgress({ type: "saving", requestId });
+        onHandoff?.();
         return;
       }
       // ffmpeg 不可用时兜底走浏览器直接下载
-      apiDownload(fileBlob, fileName, ext, options, requestId, (ok, error) => {
+      apiDownload(fileBlob, fileName, ext, options, requestId, (ok, error, id) => {
         if (ok) { down.destroy(); }
-        onSettled?.(ok, error);
+        onSettled?.(ok, error, id);
       });
     });
   } else {
     // 文件名自带合法扩展名（如 URL 参数 filename=xxx.mp4）时优先沿用，否则用分片 URL 推断的 ext
     // destroy 推迟到落盘成功：保存失败时 buffer 仍保留，支持不重新下载直接重试保存
-    apiDownload(fileBlob, fileName, originalExt || ext, options, requestId, (ok, error) => {
+    apiDownload(fileBlob, fileName, originalExt || ext, options, requestId, (ok, error, id) => {
       if (ok) { down.destroy(); }
-      onSettled?.(ok, error);
+      onSettled?.(ok, error, id);
     });
   }
 }
@@ -1662,8 +1670,8 @@ export function apiDownload(
   ext: string,
   options: DownloadOptions,
   requestId?: string,
-  /** 落盘终态回调：complete → (true)；中断/发起失败 → (false, 原因)。不静默吞任何失败 */
-  onSettled?: (ok: boolean, error?: string) => void
+  /** 落盘终态回调：complete → (true, undefined, downloadId)；中断/发起失败 → (false, 原因)。不静默吞任何失败 */
+  onSettled?: (ok: boolean, error?: string, downloadId?: number) => void
 ): void {
   // 合并结果通过 object URL 交给浏览器下载；下载结束（完成/中断）必须 revoke，
   // 否则整份文件的 Blob 会被 URL 一直引用，页面不关就一直占着内存
@@ -1690,7 +1698,8 @@ export function apiDownload(
           // 落盘结束，释放 Blob（分片 ArrayBuffer 由调用方 destroy 释放）
           try { URL.revokeObjectURL(objectUrl); } catch { /* ignore */ }
           broadcastProgress({ type: "complete", requestId });
-          onSettled?.(ok, error);
+          // 回传 downloadId：任务记录持久化后，可随时用 chrome.downloads 校验文件是否真实存在
+          onSettled?.(ok, error, downloadId);
           if (ok && options.autoClose) {
             setTimeout(() => window.close(), 300);
           }
@@ -1754,6 +1763,10 @@ export function m3u8Parser(
   isEncrypted: boolean;
   isSampleAES: boolean;
   live: boolean;
+  /** 是否为主清单（master playlist）：此时 fragments 为空，子清单地址在 variants 里 */
+  isMaster: boolean;
+  /** 主清单里的子清单列表（按出现顺序，bandwidth 越大画质通常越高） */
+  variants: { url: string; bandwidth: number }[];
 } {
   const lines = m3u8Text.split("\n");
   const fragments: Fragment[] = [];
@@ -1767,6 +1780,12 @@ export function m3u8Parser(
   let keyUrl = "";
   let iv: Uint8Array | undefined;
   let initSegmentUrl = "";
+  /** 主清单标记与子清单集合 */
+  let isMaster = false;
+  const variants: { url: string; bandwidth: number }[] = [];
+  /** STREAM-INF 的带宽，等待下一行 URL 配对 */
+  let pendingBandwidth = 0;
+  let pendingVariant = false;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
@@ -1813,6 +1832,12 @@ export function m3u8Parser(
           }
         }
       }
+    } else if (line.startsWith("#EXT-X-STREAM-INF")) {
+      // 主清单：这一行的下一个 URL 是子清单，不能当作媒体分片
+      isMaster = true;
+      const bw = /BANDWIDTH=(\d+)/.exec(line);
+      pendingBandwidth = bw ? parseInt(bw[1]) : 0;
+      pendingVariant = true;
     } else if (line.startsWith("#EXTINF")) {
       const match = /#EXTINF:([\d.]+)/.exec(line);
       extInf = match ? parseFloat(match[1]) : 0;
@@ -1832,6 +1857,13 @@ export function m3u8Parser(
         } catch {
           url = baseUrl + url;
         }
+      }
+      // 主清单里的 URL 是子清单地址：收进 variants，不当作媒体分片下载
+      if (pendingVariant) {
+        variants.push({ url, bandwidth: pendingBandwidth });
+        pendingVariant = false;
+        pendingBandwidth = 0;
+        continue;
       }
       fragments.push({
         url,
@@ -1861,6 +1893,8 @@ export function m3u8Parser(
     totalDuration,
     isEncrypted,
     isSampleAES,
-    live
+    live,
+    isMaster,
+    variants
   };
 }

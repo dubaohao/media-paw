@@ -71,34 +71,36 @@ chrome.tabs.query({ active: true, currentWindow: true }, function (tabs) {
 G.isMobile = /Mobile|Android|iPhone|iPad/i.test(navigator.userAgent);
 
 // 所有设置变量 默认值
+// Ext/Type 的 size 单位为 KB：视频类默认 1024（>=1MB 才捕捉，小于 1M 的视频直接忽略）。
+// 清单（m3u8/mpd）、分片（ts/m4s）、音频、字幕保持 0 不过滤：清单本身只有几 KB，分片小不代表整片小。
 G.OptionLists = {
     Ext: [
-        { "ext": "flv", "size": 0, "operator": ">=", "state": true },
-        { "ext": "hlv", "size": 0, "operator": ">=", "state": true },
-        { "ext": "f4v", "size": 0, "operator": ">=", "state": true },
-        { "ext": "mp4", "size": 0, "operator": ">=", "state": true },
+        { "ext": "flv", "size": 1024, "operator": ">=", "state": true },
+        { "ext": "hlv", "size": 1024, "operator": ">=", "state": true },
+        { "ext": "f4v", "size": 1024, "operator": ">=", "state": true },
+        { "ext": "mp4", "size": 1024, "operator": ">=", "state": true },
         { "ext": "mp3", "size": 0, "operator": ">=", "state": true },
         { "ext": "wma", "size": 0, "operator": ">=", "state": true },
         { "ext": "wav", "size": 0, "operator": ">=", "state": true },
         { "ext": "m4a", "size": 0, "operator": ">=", "state": true },
         { "ext": "ts", "size": 0, "operator": ">=", "state": false },
-        { "ext": "webm", "size": 0, "operator": ">=", "state": true },
+        { "ext": "webm", "size": 1024, "operator": ">=", "state": true },
         { "ext": "ogg", "size": 0, "operator": ">=", "state": true },
-        { "ext": "ogv", "size": 0, "operator": ">=", "state": true },
+        { "ext": "ogv", "size": 1024, "operator": ">=", "state": true },
         { "ext": "acc", "size": 0, "operator": ">=", "state": true },
-        { "ext": "mov", "size": 0, "operator": ">=", "state": true },
-        { "ext": "mkv", "size": 0, "operator": ">=", "state": true },
+        { "ext": "mov", "size": 1024, "operator": ">=", "state": true },
+        { "ext": "mkv", "size": 1024, "operator": ">=", "state": true },
         { "ext": "m4s", "size": 0, "operator": ">=", "state": true },
         { "ext": "m3u8", "size": 0, "operator": ">=", "state": true },
         { "ext": "m3u", "size": 0, "operator": ">=", "state": true },
-        { "ext": "mpeg", "size": 0, "operator": ">=", "state": true },
-        { "ext": "avi", "size": 0, "operator": ">=", "state": true },
-        { "ext": "wmv", "size": 0, "operator": ">=", "state": true },
-        { "ext": "asf", "size": 0, "operator": ">=", "state": true },
-        { "ext": "movie", "size": 0, "operator": ">=", "state": true },
-        { "ext": "divx", "size": 0, "operator": ">=", "state": true },
-        { "ext": "mpeg4", "size": 0, "operator": ">=", "state": true },
-        { "ext": "vid", "size": 0, "operator": ">=", "state": true },
+        { "ext": "mpeg", "size": 1024, "operator": ">=", "state": true },
+        { "ext": "avi", "size": 1024, "operator": ">=", "state": true },
+        { "ext": "wmv", "size": 1024, "operator": ">=", "state": true },
+        { "ext": "asf", "size": 1024, "operator": ">=", "state": true },
+        { "ext": "movie", "size": 1024, "operator": ">=", "state": true },
+        { "ext": "divx", "size": 1024, "operator": ">=", "state": true },
+        { "ext": "mpeg4", "size": 1024, "operator": ">=", "state": true },
+        { "ext": "vid", "size": 1024, "operator": ">=", "state": true },
         { "ext": "aac", "size": 0, "operator": ">=", "state": true },
         { "ext": "mpd", "size": 0, "operator": ">=", "state": true },
         { "ext": "weba", "size": 0, "operator": ">=", "state": true },
@@ -108,7 +110,7 @@ G.OptionLists = {
     ],
     Type: [
         { "type": "audio/*", "size": 0, "operator": ">=", "state": true },
-        { "type": "video/*", "size": 0, "operator": ">=", "state": true },
+        { "type": "video/*", "size": 1024, "operator": ">=", "state": true },
         { "type": "application/ogg", "size": 0, "operator": ">=", "state": true },
         { "type": "application/vnd.apple.mpegurl", "size": 0, "operator": ">=", "state": true },
         { "type": "application/x-mpegurl", "size": 0, "operator": ">=", "state": true },
@@ -124,6 +126,8 @@ G.OptionLists = {
         { "type": "ig", "regex": "(^https://.*\\.fbcdn\\.net/.*)&bytestart=.*", "ext": "", "blackList": false, "state": false },
     ],
     TitleName: false,
+    /** 一次性迁移标记：true 表示「视频 <1MB 默认忽略」已迁移过（见 InitOptions），避免覆盖用户后续手动调整 */
+    smallVideoFilterV1: false,
     Player: "",
     ShowWebIco: !G.isMobile,
     MobileUserAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 13_2_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/13.0.3 Mobile/15E148 Safari/604.1",
@@ -291,13 +295,40 @@ function InitOptions() {
     // 读取sync配置数据 交给全局变量G
     chrome.storage.sync.get(G.OptionLists, function (items) {
         if (chrome.runtime.lastError) {
-            items = G.OptionLists;
+            items = { ...G.OptionLists };
         }
+        // 名称规则改为存 local：sync 有单项 8KB/写频率/跨设备覆盖限制，规则容易丢，
+        // 这里忽略 sync 里的旧值，稍后单独从 local 加载（并迁移旧数据）
+        delete items.titleRules;
         // 确保有默认值
         for (let key in G.OptionLists) {
             if (items[key] === undefined || items[key] === null) {
                 items[key] = G.OptionLists[key];
             }
+        }
+        // 一次性迁移：小于 1MB 的视频默认忽略。只把仍沿用旧默认（size=0）的视频条目调为 1024KB，
+        // 用户主动设过的阈值不动；标记落盘后不再执行，之后可在设置页自由改回 0
+        if (!items.smallVideoFilterV1) {
+            const videoExts = new Set(["flv", "hlv", "f4v", "mp4", "webm", "ogv", "mov", "mkv", "mpeg", "avi", "wmv", "asf", "movie", "divx", "mpeg4", "vid"]);
+            let migrated = false;
+            for (const item of items.Ext) {
+                if (videoExts.has(item.ext) && Number(item.size) === 0) {
+                    item.size = 1024;
+                    item.operator = ">=";
+                    migrated = true;
+                }
+            }
+            for (const item of items.Type) {
+                if (item.type === "video/*" && Number(item.size) === 0) {
+                    item.size = 1024;
+                    item.operator = ">=";
+                    migrated = true;
+                }
+            }
+            chrome.storage.sync.set({
+                smallVideoFilterV1: true,
+                ...(migrated ? { Ext: items.Ext, Type: items.Type } : {})
+            });
         }
         // Ext的Array转为Map类型 如果是范围 增加min max属性
         items.Ext = new Map(items.Ext.map(item => {
@@ -376,6 +407,23 @@ function InitOptions() {
         G = { ...items, ...G };
         G.initLocalComplete = true;
     });
+    // 名称规则：独立存 local，保证持久可靠；local 为空时从 sync 迁移一次旧数据
+    chrome.storage.local.get({ titleRules: null }, function (localItems) {
+        if (Array.isArray(localItems?.titleRules)) {
+            G.titleRules = localItems.titleRules;
+            return;
+        }
+        chrome.storage.sync.get({ titleRules: null }, function (syncItems) {
+            const legacy = syncItems?.titleRules;
+            if (Array.isArray(legacy) && legacy.length > 0) {
+                G.titleRules = legacy;
+                // 迁移到 local 后删除 sync 里的旧 key，后续以 local 为准（也释放 sync 配额）
+                chrome.storage.local.set({ titleRules: legacy }, function () {
+                    chrome.storage.sync.remove("titleRules");
+                });
+            }
+        });
+    });
 }
 // 监听变化，新值给全局变量
 chrome.storage.onChanged.addListener(function (changes, namespace) {
@@ -384,6 +432,13 @@ chrome.storage.onChanged.addListener(function (changes, namespace) {
         return;
     }
     for (let [key, { oldValue, newValue }] of Object.entries(changes)) {
+        // 名称规则以 local 为准：忽略 sync 区的旧值变化（旧数据回写/跨设备同步都不能覆盖本地规则）
+        if (key === "titleRules") {
+            if (namespace === "local") {
+                G.titleRules = Array.isArray(newValue) ? newValue : G.OptionLists.titleRules;
+            }
+            continue;
+        }
         newValue ??= G.OptionLists[key];
         if (key == "Ext") {
             G.Ext = new Map(newValue.map(item => {

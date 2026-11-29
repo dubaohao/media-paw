@@ -267,6 +267,14 @@ function findMedia(data, isRegex = false, filter = false, timer = false) {
         }
         //放过类型为media的资源
         if (data.type == "media") {
+            // 大小过滤对 media 类型同样生效：带后缀的小视频（如 <1MB 的广告/预览 mp4）不再捕捉。
+            // 只按 URL 后缀对应的阈值规则判断，不按 MIME——避免误杀 m3u8 的 ts / DASH 的 m4s 分片
+            // （分片 content-type 常是 video/mp4，但分片小不代表整片小，它们的后缀阈值均为 0 不过滤）
+            const mediaExtRule = ext != undefined ? G.Ext.get(ext) : undefined;
+            if (mediaExtRule?.state && mediaExtRule.size != 0 &&
+                data.header?.size != undefined && !operatorCheck(data.header.size, mediaExtRule)) {
+                return;
+            }
             filter = true;
             data.catchReason ??= "浏览器识别为media类型";
         }
@@ -835,10 +843,52 @@ chrome.runtime.onMessage.addListener(function (Message, sender, sendResponse) {
         sendResponse("ok");
         return true;
     }
+    // 回收 FFmpeg 页：m3u8 下载页每处理 N 个任务后请求关闭（下次提交会自动新开），避免内存持续增长
+    if (Message.Message == "recycleFFmpegTab") {
+        chrome.tabs.query({ url: G.ffmpegConfig.url + "*" }, function (tabs) {
+            if (chrome.runtime.lastError) { return; }
+            for (const tab of tabs) {
+                if (tab.id != null) { chrome.tabs.remove(tab.id); }
+            }
+        });
+        sendResponse("ok");
+        return true;
+    }
     if (Message.Message == "damnUrlHas") {
         sendResponse(G.damnUrlSet.has(Message.tabId));
         return true;
     }
+});
+
+/**
+ * FFmpeg 完成回执兜底（下载页已关闭时）：
+ * m3u8 下载页提交 ffmpeg 任务时把「任务 id」放进消息的 tabId 字段，ffmpeg 页会原样带回。
+ * - 下载页仍在管理任务（主实例心跳新鲜）：由页面自己处理并广播，后台不插手，避免互相覆盖记录
+ * - 页面已关闭/失效：后台直接把对应任务记录标记为完成，重新打开下载页即可看到结果
+ */
+chrome.runtime.onMessage.addListener(function (Message: any) {
+    if (Message?.Message !== "catCatchFFmpegResult" || Message.state !== "ok") { return; }
+    const taskId = Message.tabId;
+    if (typeof taskId !== "string") { return; }
+    /** 主实例锁所在存储区（优先 session，与下载页保持一致） */
+    const ownerArea: any = (chrome.storage as any).session || chrome.storage.local;
+    ownerArea.get("m3u8PageOwner", function (res: any) {
+        const owner = res?.["m3u8PageOwner"];
+        // 12 秒内有心跳：下载页还活着，交给页面处理
+        if (owner && Date.now() - (owner.ts || 0) < 12000) { return; }
+        const key = "m3u8TaskRecords";
+        chrome.storage.local.get(key, function (r: any) {
+            const list = r?.[key];
+            if (!Array.isArray(list)) { return; }
+            let changed = false;
+            const next = list.map((rec: any) => {
+                if (rec?.id !== taskId || rec?.state === "complete") { return rec; }
+                changed = true;
+                return { ...rec, state: "complete", finishedAt: Date.now(), tips: "FFmpeg 处理完成" };
+            });
+            if (changed) { chrome.storage.local.set({ [key]: next }); }
+        });
+    });
 });
 
 // 选定标签 更新G.tabId

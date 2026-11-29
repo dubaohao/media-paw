@@ -52,8 +52,13 @@ export type DownloadState =
   | "downloading"
   | "paused"
   | "merging"
+  /** 已提交 FFmpeg 但超时未收到完成回执：结果待用户确认 */
+  | "unconfirmed"
   | "complete"
   | "error";
+
+/** 文件检测结果：ok=文件存在；missing=未找到或未完成；unknown=无法确认 */
+export type FileCheckResult = "ok" | "missing" | "unknown";
 
 /** 任务级并发默认上限（设置项 M3u8MaxTasks 可调）。
  *  每个任务会把整部视频的分片缓冲留在页面内存中，并发过高会迅速耗尽渲染进程内存导致全部任务卡死。
@@ -85,6 +90,13 @@ function clampThreads(value: any): number {
 const STALL_TIMEOUT_MS = 60 * 1000;
 /** 解析超时：拉取 m3u8 清单超过该时长无响应 → 中止并报错（避免任务永久停在「解析中」） */
 const PARSE_TIMEOUT_MS = 30 * 1000;
+/** FFmpeg 回执超时：超过该时长仍未收到完成回执，任务标记为「待确认」并释放 FFmpeg 队列 */
+const FFMPEG_RESULT_TIMEOUT_MS = 3 * 60 * 1000;
+/** 合并超时：本地保存等无回执覆盖的合并超过该时长无终态 → 转「待确认」并释放并发槽
+ * （FFmpeg 已接管的走回执超时专属处理；排队等待 FFmpeg 的由队列推进，不计时） */
+const MERGE_TIMEOUT_MS = 3 * 60 * 1000;
+/** FFmpeg 页每处理多少个任务后回收一次（关闭页面，下次自动新开），避免其内存持续增长 */
+const FFMPEG_PAGE_JOBS_LIMIT = 10;
 /** 看门狗巡检间隔 */
 const STALL_CHECK_INTERVAL_MS = 10 * 1000;
 
@@ -165,6 +177,8 @@ interface TaskRuntime {
   lastProgressAt: number;
   /** 该任务的 DNR 请求头规则 id */
   dnrRuleId?: number;
+  /** 进入「合并中」的时刻（看门狗兜底用，离开合并态清零） */
+  mergingAt?: number;
 }
 
 /** 单个下载任务 */
@@ -175,6 +189,8 @@ export interface M3u8Task {
   createdAt: number;
   /** 结束时间（下载完成/失败时记录，重新开始后清空） */
   finishedAt?: number;
+  /** 浏览器下载 id（直连保存路径）：用于「检测文件」时校验是否真实落盘 */
+  downloadId?: number;
   /** 创建任务时来源网页的地址（留档：便于日后回到原网页重新抓取/下载） */
   sourcePageUrl: string;
   /** m3u8 地址 */
@@ -229,6 +245,8 @@ interface PersistedTask {
   createdAt?: number;
   /** 结束时间（完成/失败，旧记录可能没有） */
   finishedAt?: number;
+  /** 浏览器下载 id（直连保存路径，用于校验文件是否存在） */
+  downloadId?: number;
   /** 来源网页地址（留档） */
   tabUrl?: string;
   url: string;
@@ -288,9 +306,13 @@ function occupiedSlots(list: M3u8Task[]): number {
   ).length;
 }
 
+/** 该次合并是否会交给 FFmpeg 页处理（与 mergeTs 内部的分支判断保持一致） */
+function willUseFfmpeg(options: any, ctx: any): boolean {
+  return !options?.streamSaver && !!(options?.ffmpeg || ctx?.ffmpegAction || ctx?.isSendFfmpeg);
+}
+
 interface StoreValue {
-  ready: boolean;
-  /**
+  ready: boolean;  /**
    * 多开保护：非 null 表示本页不是任务主实例（另一个下载页正在管理任务），
    * 本页不恢复也不保存任务记录，由页面展示提示，避免多页互相覆盖记录
    */
@@ -301,6 +323,8 @@ interface StoreValue {
   focusPrimaryPage: () => void;
   /** 任务列表（任务栏渲染） */
   tasks: M3u8Task[];
+  /** 未能写入本地存储的任务（超出上限或写入失败）：刷新/重开后会丢失 */
+  unsavedIds: Record<string, boolean>;
   /** 当前查看的任务 id */
   activeTaskId: string | null;
   setActiveTaskId: (id: string) => void;
@@ -355,6 +379,13 @@ interface StoreValue {
   pauseAllActive: () => void;
   /** 批量：清理全部「下载完成」任务记录 */
   clearCompletedTasks: () => void;
+  /** 文件检测结果（按任务 id）：ok=存在 / missing=不存在 / unknown=无法确认 */
+  fileCheck: Record<string, { result: FileCheckResult; at: number }>;
+  /** 检测单个已完成任务的文件是否存在 */
+  checkTaskFile: (taskId: string) => void;
+  /** 检测全部已完成任务 */
+  /** 检测全部已完成任务，返回各结果的数量汇总 */
+  checkAllCompleted: () => Promise<{ ok: number; missing: number; unknown: number }>;
   updateOptions: (patch: Partial<DownloadOptions>) => void;
   parseUrl: (url: string, requestHeaders?: any) => Promise<void>;
   parseText: (text: string, baseUrl?: string) => Promise<void>;
@@ -369,6 +400,8 @@ interface StoreValue {
   retryAllErrors: () => void;
   /** 重试指定失败任务（卡片级）：失败后缓冲已释放，复用已解析清单整部重新下载 */
   retryTask: (taskId: string) => void;
+  /** 强制重试指定失败任务（卡片级）：删除全部缓存数据、跳过文件存在检测，重新解析并加入下载/排队 */
+  forceRetryTask: (taskId: string) => void;
   /** 开始指定任务（卡片级）：有清单直接下载，无清单重新解析并自动开始 */
   startTask: (taskId: string) => void;
   /** 从头重试指定任务（卡片级）：中止当前下载、清空进度后重新解析并自动开始完整下载 */
@@ -433,6 +466,78 @@ export function computeFileName(task: M3u8Task): string {
   return `${name}.${ext}`;
 }
 
+/** 判断一条浏览器下载记录是否为真实落盘（完成、文件存在、大小合理） */
+function isSavedItem(item?: chrome.downloads.DownloadItem): boolean {
+  if (!item) { return false; }
+  if (item.state !== "complete" || item.exists === false) { return false; }
+  return item.fileSize == null || item.fileSize > 0;
+}
+
+/**
+ * 真实状态探测：查询任务对应的文件在浏览器下载记录里的真实情况
+ * - 有 downloadId（直连保存）：按 id 精确查询
+ * - 无 downloadId（FFmpeg 保存/旧记录）：按输出文件名在最近的完成记录里近似匹配
+ * @param task 待校验的任务
+ * @returns ok=文件已完整存在；missing=确认不存在/未完成；unknown=无法确认（记录已被清理等）
+ */
+function probeTaskFile(task: M3u8Task): Promise<FileCheckResult> {
+  return new Promise(resolve => {
+    try {
+      if (task.downloadId != null) {
+        chrome.downloads.search({ id: task.downloadId }, items => {
+          const item = items?.[0];
+          // 记录已被浏览器清理：无法确认（不能当成文件不存在）
+          if (!item) { resolve("unknown"); return; }
+          resolve(isSavedItem(item) ? "ok" : "missing");
+        });
+        return;
+      }
+      const name = computeFileName(task);
+      const base = name.replace(/\.[a-zA-Z0-9]{1,4}$/, "").toLowerCase();
+      if (!base) { resolve("unknown"); return; }
+      // 重命名匹配正则只需编译一次：浏览器自动重命名形式为「base (n)」
+      const renamedRe = new RegExp(`^${base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(\\d+\\)$`);
+      /**
+       * 文件名是否对应该任务：去扩展名后完全同名，或浏览器自动重命名的「base (n).ext」。
+       * 不能用 startsWith——短前缀会误伤同前缀的无关文件（如 video 匹配 video2），
+       * 误判"已下载"会导致重试直接标完成、拒绝重新下载
+       */
+      const isSameFile = (fileName: string): boolean => {
+        const stem = fileName.toLowerCase().replace(/\.[a-zA-Z0-9]{1,4}$/, "");
+        return stem === base || renamedRe.test(stem);
+      };
+      chrome.downloads.search(
+        { state: "complete", limit: 1000, orderBy: ["-startTime"] },
+        items => {
+          const matched = (items || []).some(it => {
+            const fileName = (it.filename || "").split(/[\\/]/).pop() || "";
+            return isSameFile(fileName) && isSavedItem(it);
+          });
+          if (matched) { resolve("ok"); return; }
+          // 有同名记录但没完成 → 明确缺失；一条都没有 → 无法确认
+          const hasSameName = (items || []).some(it => {
+            const fileName = (it.filename || "").split(/[\\/]/).pop() || "";
+            return isSameFile(fileName);
+          });
+          resolve(hasSameName ? "missing" : "unknown");
+        }
+      );
+    } catch {
+      resolve("unknown");
+    }
+  });
+}
+
+/**
+ * 真实状态校验：任务对应的文件是否已经完整落盘
+ * 用于重试/重新开始前先确认「是不是其实已经下载过了」，避免无脑重新下载掩盖真实状态。
+ * @param task 待校验的任务
+ * @returns true=文件已完整存在；false=未找到/未完成/无法确认
+ */
+async function isTaskFileSaved(task: M3u8Task): Promise<boolean> {
+  return (await probeTaskFile(task)) === "ok";
+}
+
 /** M3U8 Store Provider：封装多任务解析/下载/状态管理 */
 export function M3u8StoreProvider(props: {
   url?: string | null;
@@ -470,6 +575,11 @@ export function M3u8StoreProvider(props: {
   const [ready, setReady] = useState(false);
   /** 任务列表 */
   const [tasks, setTasks] = useState<M3u8Task[]>([]);
+  /**
+   * 未能写入本地存储的任务（超出 200 条上限被裁剪，或 storage 写入失败如配额满）。
+   * 页面据此提示：这些任务刷新/重开后不会恢复。
+   */
+  const [unsavedIds, setUnsavedIds] = useState<Record<string, boolean>>({});
   /** 当前查看的任务 id */
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   /** 任务级并发上限（设置项 M3u8MaxTasks，默认 5）：同时下载几个任务 */
@@ -503,6 +613,20 @@ export function M3u8StoreProvider(props: {
   const restoredRef = useRef(false);
   /** 持久化写回防抖定时器（分片进度高频更新时合并写入） */
   const persistTimerRef = useRef<number | null>(null);
+  /**
+   * FFmpeg 合并发送队列：FFmpeg 页面实现未知，一次只提交一个任务，
+   * 等它的完成回执回来后再提交下一个，避免并发发送把对方页面搞乱。
+   */
+  const ffmpegQueueRef = useRef<Array<() => void>>([]);
+  /** 当前是否有已提交、正在等待 FFmpeg 回执的任务 */
+  const ffmpegBusyRef = useRef(false);
+  /** 当前 FFmpeg 页已处理的任务数：达到上限后回收该页面，避免其内存持续增长 */
+  const ffmpegPageJobsRef = useRef(0);
+  /**
+   * 已提交给 FFmpeg、等待「真实完成回执」的任务（taskId → 提交时间 + 完成提示）。
+   * 回执的 tabId 字段就是任务 id，可精确匹配；超时未收到回执时兜底按完成处理。
+   */
+  const ffmpegHandoffRef = useRef<Map<string, { at: number; tip: string }>>(new Map());
 
   // —— 多开保护：同一时间只有一个主实例负责恢复/保存任务记录 ——
   /** 本页是否为主实例（确认前不恢复、不保存，避免多页覆盖记录） */
@@ -600,9 +724,12 @@ export function M3u8StoreProvider(props: {
         area.get(PAGE_OWNER_KEY, (res: any) => {
           if (cancelled) { return; }
           const owner = res?.[PAGE_OWNER_KEY] as PageOwnerInfo | undefined;
+          // 同一个标签页：说明是刷新前旧实例留下的锁，直接接管，不弹「已有下载页」提示
+          const sameTab = owner?.tabId != null && tabId != null && owner.tabId === tabId;
           const alive =
             !!owner &&
             owner.instanceId !== instanceId &&
+            !sameTab &&
             Date.now() - (owner.ts || 0) < PAGE_OWNER_STALE_MS;
           if (alive && !takeover) {
             // 已有活跃主实例：本页降级为副实例，只显示提示
@@ -633,15 +760,21 @@ export function M3u8StoreProvider(props: {
     };
     chrome.storage.onChanged.addListener(onChanged);
 
+    /** 刷新/关闭页面时同步释放主实例锁（React 卸载不一定执行），避免下次打开误判有活跃页面 */
+    const releaseOwner = () => {
+      if (!ownerClaimedRef.current) { return; }
+      ownerClaimedRef.current = false;
+      try { area.remove(PAGE_OWNER_KEY); } catch { /* ignore */ }
+    };
+    window.addEventListener("pagehide", releaseOwner);
+
     return () => {
       cancelled = true;
+      window.removeEventListener("pagehide", releaseOwner);
       chrome.storage.onChanged.removeListener(onChanged);
       stopHeartbeat();
       // 页面关闭时释放主实例锁，其他页面可立即接管
-      if (ownerClaimedRef.current) {
-        ownerClaimedRef.current = false;
-        try { area.remove(PAGE_OWNER_KEY); } catch { /* ignore */ }
-      }
+      releaseOwner();
     };
   }, []);
 
@@ -763,14 +896,21 @@ export function M3u8StoreProvider(props: {
       if (r.options) { task.options = { ...task.options, ...r.options }; }
       if (r.progress) { task.progress = { ...task.progress, ...r.progress }; }
       task.tips = r.tips ?? "";
-      // 仅终态原样恢复；未完成任务已丢失缓冲与清单，恢复为 idle（等待重新下载）
+      // 仅终态（完成/失败/FFmpeg 待确认）原样恢复；未完成任务已丢失缓冲与清单，恢复为 idle
       task.state =
-        r.state === "complete" ? "complete" : r.state === "error" ? "error" : "idle";
+        r.state === "complete" ? "complete"
+          : r.state === "error" ? "error"
+            : r.state === "unconfirmed" ? "unconfirmed"
+              : "idle";
       // 结束时间（完成/失败）随记录恢复，用于卡片展示
       if (typeof r.finishedAt === "number") { task.finishedAt = r.finishedAt; }
+      // 浏览器下载 id 随记录恢复，「检测文件」时可直接按 id 校验
+      if (typeof r.downloadId === "number") { task.downloadId = r.downloadId; }
       // 未完成任务进度已失效：给出明确提示，避免用户以为还能续传
       if (task.state === "idle") {
-        task.tips = "页面刷新前该任务未完成，缓冲已丢失，请点击下载或「从头重试」重新开始";
+        // 缓冲与分片都不再存在，进度归零：否则刷新后进度条会停在满格，误以为只是没合并
+        task.progress = { success: 0, total: 0, percent: 0, buffersize: 0, duration: 0 };
+        task.tips = "页面刷新前该任务未完成，缓冲已丢失，请点「从头重试」重新下载";
       }
       // 恢复后不自动开始下载，避免打开页面就重新下载一堆任务
       task.autoDown = false;
@@ -785,6 +925,7 @@ export function M3u8StoreProvider(props: {
       id: t.id,
       createdAt: t.createdAt,
       finishedAt: t.finishedAt,
+      downloadId: t.downloadId,
       tabUrl: t.sourcePageUrl,
       url: t.url,
       title: t.title,
@@ -804,15 +945,29 @@ export function M3u8StoreProvider(props: {
     try {
       // 只保留最新的 N 条记录：列表按加入顺序排列，slice(-N) 即保留最新
       const capped = records.slice(-TASK_RECORD_LIMIT);
+      const persisted = new Set(capped.map(r => r.id));
+      // 超出上限被裁掉的任务：标记为「未保存」，页面会提示刷新后不会恢复
+      const dropped: Record<string, boolean> = {};
+      for (const r of records) {
+        if (!persisted.has(r.id)) { dropped[r.id] = true; }
+      }
+      setUnsavedIds(dropped);
       chrome.storage.local.set({ [TASK_STORE_KEY]: capped }, () => {
         // 配额写满等问题会静默失败，这里显式记录，便于排查“刷新后任务没了”
         const err = chrome.runtime.lastError;
         if (err) {
           console.warn("[猫爪] 下载任务记录保存失败：", err.message);
+          // 写入失败：本次记录全部视为未保存，页面上给出明确提示
+          const all: Record<string, boolean> = {};
+          for (const r of records) { all[r.id] = true; }
+          setUnsavedIds(all);
         }
       });
     } catch {
-      /* storage 不可用时忽略 */
+      // storage 完全不可用：同样标记为未保存
+      const all: Record<string, boolean> = {};
+      for (const r of records) { all[r.id] = true; }
+      setUnsavedIds(all);
     }
   }, []);
 
@@ -836,6 +991,8 @@ export function M3u8StoreProvider(props: {
             } else {
               p.finishedAt = undefined
             }
+            // 进入/离开「合并中」记录时刻：供看门狗发现无回执覆盖的合并卡死（本地保存/异常残留）
+            t.runtime.mergingAt = p.state === "merging" ? Date.now() : 0
           }
           // 任务状态变化时回写嗅探记录的下载状态（background 持久化 + 广播，驱动侧边栏待办队列）
           if (p.state && p.state !== t.state && t.tabId != null && t.requestId) {
@@ -878,6 +1035,21 @@ export function M3u8StoreProvider(props: {
     []
   );
 
+  // —— 文件检测（手动触发 + 重试前自动校验）：校验任务在浏览器下载记录里是否真实落盘 ——
+  /** 检测结果：ok=文件存在；missing=未找到或未完成；unknown=无法确认 */
+  const [fileCheck, setFileCheck] = useState<Record<string, { result: FileCheckResult; at: number }>>({});
+
+  /** 写入某个任务的检测结果 */
+  const setFileCheckResult = useCallback((taskId: string, result: FileCheckResult) => {
+    setFileCheck(prev => ({ ...prev, [taskId]: { result, at: Date.now() } }));
+  }, []);
+
+  /**
+   * 手动检测函数的引用：回执/合并完成的早期回调定义在 checkTaskFile 之前，
+   * 通过 ref 调用，避免依赖顺序问题
+   */
+  const checkFileRef = useRef<(taskId: string) => void>(() => {});
+
   /**
    * 释放任务已下载的分片缓冲与合并上下文（保留密钥缓存）
    * 任务失败/停止/关闭时调用：destroy 会停止下载并清空事件，避免旧回调继续改写状态，
@@ -907,6 +1079,27 @@ export function M3u8StoreProvider(props: {
   releaseBuffersRef.current = releaseTaskBuffers;
 
   /**
+   * 缓冲已释放后把分片与进度归零（真实状态：内存里已经没有可续传的数据）
+   * 停止/取消/超预算释放等入口调用，避免界面仍显示满格进度、让人误以为可以继续
+   */
+  const resetLostProgress = useCallback((task: M3u8Task) => {
+    const segments = task.playlist?.fragments?.length
+      ? task.playlist.fragments.map((f, i) => ({
+          index: i,
+          state: "pending" as const,
+          received: 0,
+          total: 0,
+          url: f.url,
+          retryCount: 0
+        }))
+      : [];
+    updateTask(task.id, {
+      segments,
+      progress: { success: 0, total: 0, percent: 0, buffersize: 0, duration: 0 }
+    });
+  }, [updateTask]);
+
+  /**
    * 失败任务缓冲保留策略：失败任务默认保留已下载分片并占用并发槽阻塞新任务，
    * 让用户先决定「重下失败项 / 跳过失败并合并 / 关闭」，避免白下 90%。
    * 但所有失败任务合计超过 FAILED_BUFFER_LIMIT 时，从最旧的开始释放缓冲，
@@ -924,6 +1117,8 @@ export function M3u8StoreProvider(props: {
       const release = (t: M3u8Task) => {
         total -= bufferBytes(t);
         releaseTaskBuffers(t);
+        // 缓冲已释放：进度归零，避免仍显示已下载的假象
+        resetLostProgress(t);
         updateTask(t.id, { tips: "内存超出预算，已释放缓冲，需重新下载" });
       };
       // 从最旧的开始释放，优先放过本次刚失败的任务
@@ -936,7 +1131,7 @@ export function M3u8StoreProvider(props: {
       const keep = failed.find(t => t.id === keepTaskId);
       if (keep && total > FAILED_BUFFER_LIMIT && keep.runtime.down) { release(keep); }
     },
-    [releaseTaskBuffers, updateTask]
+    [releaseTaskBuffers, resetLostProgress, updateTask]
   );
 
   /**
@@ -1069,6 +1264,14 @@ export function M3u8StoreProvider(props: {
       updateTask(task.id, { state: "parsing" });
       try {
         const result = m3u8Parser(text, baseUrlVal);
+        // 真实结果校验：拿不到任何媒体分片就不算解析成功，避免后续把空/文本数据当视频合并
+        if (!result.fragments.length) {
+          throw new Error(
+            result.isMaster
+              ? "地址是主清单，且没能取到子清单，请改用具体清晰度的 m3u8 地址"
+              : "清单中没有可用分片，可能不是有效的 m3u8 媒资清单"
+          );
+        }
         const totalDuration = result.totalDuration;
         let estimateFileSize = 0;
         if (!result.live && result.fragments.length > 0) {
@@ -1130,13 +1333,28 @@ export function M3u8StoreProvider(props: {
           // 非 2xx 响应（如 403 空响应）直接抛错，避免把空正文静默解析成「0 个文件」
           throw new Error(`HTTP ${resp.status}`);
         }
-        const text = await resp.text();
-        await parseTaskText(task, text, m3u8Url);
+        let text = await resp.text();
+        let base = m3u8Url;
+        // 主清单（#EXT-X-STREAM-INF）：真正的媒体分片在子清单里，
+        // 直接按主清单解析只会得到 1 个“分片”（其实是子清单文本），必须取一个子清单再解析
+        const probe = m3u8Parser(text, base);
+        if (probe.isMaster && probe.variants.length > 0) {
+          // 选带宽最高的子清单（画质最高），子清单地址同样沿用任务的请求头
+          const best = [...probe.variants].sort((a, b) => b.bandwidth - a.bandwidth)[0];
+          const sub = await fetch(best.url, {
+            headers: task.requestHeaders ?? {},
+            signal: controller.signal
+          });
+          if (!sub.ok) { throw new Error(`HTTP ${sub.status}（子清单）`); }
+          text = await sub.text();
+          base = best.url;
+        }
+        await parseTaskText(task, text, base);
       } catch (e: any) {
         // 超时被中止时给出明确原因，避免任务永久停在「解析中」
         const tips = e?.name === "AbortError"
           ? "解析超时（30 秒无响应），可点重试重新解析"
-          : String(e?.message ?? e);
+          : `清单获取失败（${String(e?.message ?? e)}）：地址可能已过期或需要登录态，请在原网页重新抓取后再下载`;
         updateTask(task.id, { state: "error", tips });
       } finally {
         window.clearTimeout(timer);
@@ -1144,6 +1362,74 @@ export function M3u8StoreProvider(props: {
     },
     [addTaskHeadersRule, parseTaskText, updateTask]
   );
+
+  /**
+   * 启动下一个排队中的 FFmpeg 合并任务。
+   * FFmpeg 页面的实现未知，一次只提交一个，等回执回来后再提交下一个，避免并发冲突。
+   */
+  const pumpFfmpegQueue = useCallback(() => {
+    if (ffmpegBusyRef.current) { return; }
+    const job = ffmpegQueueRef.current.shift();
+    if (!job) { return; }
+    ffmpegBusyRef.current = true;
+    try {
+      job();
+    } catch {
+      // 提交异常：释放占用并让队列继续
+      ffmpegBusyRef.current = false;
+      setTimeout(() => pumpFfmpegQueue(), 0);
+    }
+  }, []);
+
+  /** FFmpeg 任务结束（完成回执/失败兜底/超时）：释放占用并提交队列里的下一个 */
+  const finishFfmpegJob = useCallback(() => {
+    if (!ffmpegBusyRef.current) { return; }
+    ffmpegBusyRef.current = false;
+    pumpFfmpegQueue();
+  }, [pumpFfmpegQueue]);
+
+  /**
+   * 统计 FFmpeg 页处理量：每完成 N 个任务，在队列空闲时通知后台关闭该页面（下次自动新开），
+   * 避免 FFmpeg 页长期缓存视频导致内存越占越大。
+   */
+  const maybeRecycleFfmpegPage = useCallback(() => {
+    ffmpegPageJobsRef.current += 1;
+    if (ffmpegPageJobsRef.current < FFMPEG_PAGE_JOBS_LIMIT) { return; }
+    // 还有任务在提交/排队：先不关，避免把正在处理的任务一起关掉
+    if (ffmpegBusyRef.current || ffmpegQueueRef.current.length > 0) { return; }
+    ffmpegPageJobsRef.current = 0;
+    try {
+      chrome.runtime.sendMessage({ Message: "recycleFFmpegTab" });
+    } catch { /* SW 未就绪时忽略 */ }
+  }, []);
+
+  /**
+   * 把任务标记为「已下载完成」并清理运行时资源
+   * 用于点重试/开始前检测到文件其实已经存在：不再重复下载，直接收尾并释放并发槽与内存
+   * @param task 目标任务
+   * @param tips 卡片上展示的说明文案
+   */
+  const markTaskAsSaved = useCallback((task: M3u8Task, tips: string) => {
+    // 解除可能残留的 FFmpeg 回执等待，避免旧回执再改写状态
+    if (ffmpegHandoffRef.current.delete(task.id)) { finishFfmpegJob(); }
+    releaseTaskBuffers(task);
+    updateTask(task.id, {
+      state: "complete",
+      finishedAt: Date.now(),
+      tips,
+      // 文件已在磁盘上：进度条按满格展示，分片数取已知总数
+      progress: {
+        ...task.progress,
+        success: task.progress.total > 0 ? task.progress.total : task.progress.success,
+        percent: 100
+      }
+    });
+    if (task.requestId) {
+      broadcastProgress({ type: "complete", requestId: task.requestId });
+    }
+    // 释放并发槽：让排队中的任务补位
+    setTimeout(() => dispatchRef.current?.(), 0);
+  }, [releaseTaskBuffers, updateTask, finishFfmpegJob]);
 
   /**
    * 启动指定任务的下载（自定义密钥/IV/流式等以任务自身 options 为准）
@@ -1186,7 +1472,25 @@ export function M3u8StoreProvider(props: {
       // 先记入本轮占用再改状态：等下一次渲染后 tasksRef 已反映 downloading，届时释放占位
       startingSlotsRef.current.add(task.id);
       setTimeout(() => { startingSlotsRef.current.delete(task.id); }, 0);
-      updateTask(task.id, { state: "downloading", tips: "" });
+      // 真实状态校验：没有下载器实例 = 内存里没有任何分片缓冲（刷新恢复/停止后已释放），
+      // 本次是完整重新下载，必须把分片与进度归零，避免沿用旧记录显示成满格
+      if (!rt.down) {
+        updateTask(task.id, {
+          state: "downloading",
+          tips: "",
+          segments: playlist.fragments.map((f, i) => ({
+            index: i,
+            state: "pending" as const,
+            received: 0,
+            total: 0,
+            url: f.url,
+            retryCount: 0
+          })),
+          progress: { success: 0, total: 0, percent: 0, buffersize: 0, duration: 0 }
+        });
+      } else {
+        updateTask(task.id, { state: "downloading", tips: "" });
+      }
       // 启动/重新开始时重置看门狗计时
       rt.lastProgressAt = Date.now();
       // 下载启动即向侧边栏广播 downloading，资源行按钮立即切换为暂停态
@@ -1254,10 +1558,15 @@ export function M3u8StoreProvider(props: {
           ffmpegAction: task.ffmpeg ?? undefined,
           taskId: task.taskId ?? undefined,
           quantity: task.quantity ? parseInt(task.quantity) : undefined,
-          isSendFfmpeg: false
+          isSendFfmpeg: false,
+          // ffmpeg 回执标识：任务 id 唯一且可持久化，页面关闭后后台也能按它更新记录
+          localTaskId: task.id,
+          pageTabId: pageTabIdRef.current ?? undefined
         };
         // 保存上下文：forceMerge（跳过失败分片强制合并）时复用
         rt.ctx = ctx;
+        /** 首个失败分片的错误原因：写进失败提示，便于判断是 403/超时还是解密失败 */
+        let firstSegmentError = "";
         const down = await downloadM3u8(ctx, options, {
           onSegmentProgress: p => {
             // 收到字节进度即续命，看门狗只处理真正“一个字节都没有”的挂起
@@ -1286,6 +1595,8 @@ export function M3u8StoreProvider(props: {
             }));
           },
           onSegmentError: (index, error) => {
+            // 记录首个错误原因，失败提示里带上，便于判断是 403/超时还是解密失败
+            if (!firstSegmentError) { firstSegmentError = String((error as any)?.message ?? error ?? ""); }
             updateTaskSegment(task.id, index, { state: "error", error });
           },
           // 全部分片到达终态但存在失败分片：allCompleted 不会触发，任务在此进入 error 终态
@@ -1296,8 +1607,10 @@ export function M3u8StoreProvider(props: {
             // 注意：不能排除 options.ffmpeg —— 默认设置就开着 FFmpeg，且 mergeTs 的 ffmpeg 路径
             // 同样会先过滤失败分片产生的空 buffer，跳过后合并是安全的；流式下载已直写磁盘，只能排除
             const ratio = total > 0 ? success / total : 0;
+            // 真实状态校验：必须确实下载到了数据（分片数与字节数都大于 0）才允许跳过失败合并
             const canAutoMerge =
               !options.streamSaver && !!rt.ctx && down.success > 0 &&
+              (down.buffersize ?? 0) > 0 &&
               failCount <= AUTO_SKIP_MERGE_MAX_FAILED && ratio > AUTO_SKIP_MERGE_MIN_RATIO;
             if (canAutoMerge) {
               updateTask(task.id, {
@@ -1313,10 +1626,21 @@ export function M3u8StoreProvider(props: {
                 });
               }
               // mergeTs 已过滤 buffer 空洞（失败分片）；落盘成功才算完成
-              mergeTs(down, rt.ctx, { ...options, autoClose: false }, undefined, (ok, error) => {
+              const usesFfmpeg = willUseFfmpeg(options, rt.ctx);
+              const runMerge = () => {
+                // 排队期间任务可能被关闭/取消/重试：rt.down 被释放即视为失效，跳过本次合并。
+                // 不要用 tasksRef 的 state 判断（入队瞬间 ref 仍是「下载中」，会误跳过自身）。
+                const cur = tasksRef.current.find(t => t.id === task.id);
+                if (!cur || rt.down !== down) {
+                  if (usesFfmpeg) { finishFfmpegJob(); }
+                  return;
+                }
+                mergeTs(down, rt.ctx, { ...options, autoClose: false }, undefined, (ok, error, downloadId) => {
+                if (usesFfmpeg) { finishFfmpegJob(); }
                 if (ok) {
                   updateTask(task.id, {
                     state: "complete",
+                    downloadId,
                     tips: `已跳过 ${failCount} 个失败分片，下载完成`
                   });
                   if (task.requestId) {
@@ -1331,12 +1655,32 @@ export function M3u8StoreProvider(props: {
                   releaseTaskBuffers(task);
                 }
                 dispatchRef.current?.();
+              }, () => {
+                // 提交期间任务可能已被重启/取消：已失效就不再回写状态，避免把新流程拉回「合并中」
+                const cur = tasksRef.current.find(t => t.id === task.id);
+                if (!cur || rt.down !== down) { finishFfmpegJob(); return; }
+                // FFmpeg 已接管：不立刻算完成，等完成回执（超时由看门狗兜底）
+                ffmpegHandoffRef.current.set(task.id, {
+                  at: Date.now(),
+                  tip: `已跳过 ${failCount} 个失败分片，FFmpeg 处理完成`
+                });
+                updateTask(task.id, { state: "merging", tips: "已提交 FFmpeg，正在转码/保存…" });
               });
+              };
+              if (usesFfmpeg) {
+                // 串行提交：把任务放进本地 FFmpeg 队列，收到回执后再提交下一个
+                updateTask(task.id, { state: "merging", tips: "排队等待 FFmpeg 处理…" });
+                ffmpegQueueRef.current.push(runMerge);
+                pumpFfmpegQueue();
+              } else {
+                runMerge();
+              }
               return;
             }
             updateTask(task.id, {
               state: "error",
-              tips: `${i18n.downloadFailed}（${i18n.segments || "分片"} ${failCount}/${total}）· 已保留已下载数据，处理前不会开始新任务`
+              tips: `${i18n.downloadFailed}（${i18n.segments || "分片"} ${failCount}/${total}` +
+                `${firstSegmentError ? `，原因：${firstSegmentError}` : ""}）· 已保留已下载数据，处理前不会开始新任务`
             });
             // 保留本任务已下载的分片缓冲（占用并发槽阻塞队列），让用户先决定
             // 「重下失败项 / 跳过失败并合并 / 关闭」；仅当失败任务合计超出内存预算时才释放最旧的
@@ -1354,6 +1698,30 @@ export function M3u8StoreProvider(props: {
             });
           },
           onAllCompleted: buffer => {
+            // 真实状态校验：没有任何成功分片/缓冲时不能进入「合并中」，
+            // 否则会把空数据交给 FFmpeg（表现为合并中但 FFmpeg 页没有任何输出）。
+            // 流式下载（边下边存）不经过内存缓冲，不能用 buffersize 判断。
+            if (!rt.fileStream && (!(down.success > 0) || !((down.buffersize ?? 0) > 0))) {
+              updateTask(task.id, {
+                state: "error",
+                tips: "没有可合并的数据（缓冲已丢失），请点「从头重试」重新下载"
+              });
+              releaseTaskBuffers(task);
+              dispatchRef.current?.();
+              return;
+            }
+            // 单分片且体积异常小：极可能是把清单文本/错误页当成了视频（主清单被当成分片），
+            // 不能合并成一个假文件，直接标失败并说明原因
+            if (!rt.fileStream && (down.fragments?.length ?? 0) <= 1 && (down.buffersize ?? 0) < 20 * 1024) {
+              updateTask(task.id, {
+                state: "error",
+                tips: `下载到的数据异常（仅 ${down.fragments?.length ?? 0} 个分片 / ${Math.round((down.buffersize ?? 0) / 1024)}KB），` +
+                  "可能抓到的不是视频分片清单，请换具体清晰度的 m3u8 地址后重试"
+              });
+              releaseTaskBuffers(task);
+              dispatchRef.current?.();
+              return;
+            }
             updateTask(task.id, { state: "merging" });
             if (rt.fileStream) {
               rt.fileStream.close();
@@ -1370,9 +1738,19 @@ export function M3u8StoreProvider(props: {
             } else {
               // 以浏览器真实落盘终态为准：成功 → complete；失败 → error（释放缓冲，改用从头重试）
               // autoClose 交给任务列表统一判断，避免单个任务完成就关闭整页、误杀其他任务
-              mergeTs(down, ctx, { ...options, autoClose: false }, undefined, (ok, error) => {
+              const usesFfmpeg = willUseFfmpeg(options, ctx);
+              const runMerge = () => {
+                // 排队期间任务可能被关闭/取消/重试：rt.down 被释放即视为失效，跳过本次合并。
+                // 不要用 tasksRef 的 state 判断（入队瞬间 ref 仍是「下载中」，会误跳过自身）。
+                const cur = tasksRef.current.find(t => t.id === task.id);
+                if (!cur || rt.down !== down) {
+                  if (usesFfmpeg) { finishFfmpegJob(); }
+                  return;
+                }
+                mergeTs(down, ctx, { ...options, autoClose: false }, undefined, (ok, error, downloadId) => {
+                if (usesFfmpeg) { finishFfmpegJob(); }
                 if (ok) {
-                  updateTask(task.id, { state: "complete" });
+                  updateTask(task.id, { state: "complete", downloadId });
                   maybeAutoClose(task.id);
                 } else {
                   updateTask(task.id, {
@@ -1383,7 +1761,23 @@ export function M3u8StoreProvider(props: {
                 }
                 // 释放并发额度：启动排队中的下一个任务
                 dispatchRef.current?.();
+              }, () => {
+                // 提交期间任务可能已被重启/取消：已失效就不再回写状态
+                const cur = tasksRef.current.find(t => t.id === task.id);
+                if (!cur || rt.down !== down) { finishFfmpegJob(); return; }
+                // FFmpeg 已接管：等完成回执再标记完成
+                ffmpegHandoffRef.current.set(task.id, { at: Date.now(), tip: "FFmpeg 处理完成" });
+                updateTask(task.id, { state: "merging", tips: "已提交 FFmpeg，正在转码/保存…" });
               });
+              };
+              if (usesFfmpeg) {
+                // 串行提交：收到回执后再提交下一个 FFmpeg 任务
+                updateTask(task.id, { state: "merging", tips: "排队等待 FFmpeg 处理…" });
+                ffmpegQueueRef.current.push(runMerge);
+                pumpFfmpegQueue();
+              } else {
+                runMerge();
+              }
             }
           },
           onProgress: (success, total, buffersize, duration) => {
@@ -1427,7 +1821,7 @@ export function M3u8StoreProvider(props: {
         dispatchRef.current?.();
       }
     },
-    [updateTask, updateTaskSegment, releaseTaskBuffers, enforceFailedBufferBudget, maybeAutoClose, maxParallelTasks]
+    [updateTask, updateTaskSegment, releaseTaskBuffers, enforceFailedBufferBudget, maybeAutoClose, maxParallelTasks, finishFfmpegJob, pumpFfmpegQueue]
   );
 
   /**
@@ -1466,12 +1860,50 @@ export function M3u8StoreProvider(props: {
           tips: "暂停任务占用内存过多，已自动释放缓冲，需重新下载"
         });
         releaseTaskBuffers(task);
+        // 缓冲已释放：进度归零，避免界面仍显示满格
+        resetLostProgress(task);
         pausedReleased = true;
       }
       if (pausedReleased) { dispatchRef.current?.(); }
+      // 合并中兜底：本地保存等路径没有回执超时覆盖（FFmpeg 已接管的走下方 handoff 超时，
+      // 排队等待 FFmpeg 的由队列推进不计时），超过时限仍无终态 → 转「待确认」并释放并发槽，
+      // 避免任务永久卡在「合并中」占槽、后续排队任务全部停滞；缓冲保留，真实回执晚到仍会覆盖为真实终态
+      for (const t of tasksRef.current) {
+        if (t.state !== "merging") { continue; }
+        if (ffmpegHandoffRef.current.has(t.id) || (t.tips ?? "").startsWith("排队等待 FFmpeg")) { continue; }
+        const at = t.runtime.mergingAt ?? 0;
+        if (!at || now - at < MERGE_TIMEOUT_MS) { continue; }
+        updateTask(t.id, {
+          state: "unconfirmed",
+          tips: "合并/保存长时间未结束：若弹出过「另存为」对话框请先处理，使用 FFmpeg 请到其页面确认结果；之后可从头重试或关闭"
+        });
+        dispatchRef.current?.();
+      }
+      // FFmpeg 回执兜底：长时间没收到完成回执（页面未上报/被关闭）时按已提交完成处理，避免永久占槽
+      for (const [taskId, info] of [...ffmpegHandoffRef.current]) {
+        const t = tasksRef.current.find(x => x.id === taskId);
+        // 任务已不在合并态（被关闭/取消/重试）：清掉等待项并释放 FFmpeg 队列
+        if (!t || t.state !== "merging") {
+          ffmpegHandoffRef.current.delete(taskId);
+          finishFfmpegJob();
+          continue;
+        }
+        if (now - info.at < FFMPEG_RESULT_TIMEOUT_MS) { continue; }
+        ffmpegHandoffRef.current.delete(taskId);
+        // 超时不再假装完成：标记「待确认」，让用户去 FFmpeg 页面确认结果后决定重试/关闭
+        updateTask(taskId, {
+          state: "unconfirmed",
+          tips: "FFmpeg 未返回完成回执（可能仍在处理），请到 FFmpeg 页面确认结果后再重试或关闭"
+        });
+        if (t.requestId) {
+          broadcastProgress({ type: "error", requestId: t.requestId, error: "FFmpeg 未确认" });
+        }
+        dispatchRef.current?.();
+        finishFfmpegJob();
+      }
     }, STALL_CHECK_INTERVAL_MS);
     return () => window.clearInterval(timer);
-  }, [updateTask, releaseTaskBuffers, enforceFailedBufferBudget]);
+  }, [updateTask, releaseTaskBuffers, resetLostProgress, enforceFailedBufferBudget, finishFfmpegJob]);
 
   /** 每任务 autoDown：解析完成且该任务带 autoDown 标记时自动启动下载 */
   useEffect(() => {
@@ -1497,7 +1929,14 @@ export function M3u8StoreProvider(props: {
     const slots = maxParallelTasks - running;
     const queued = list.filter(t => t.state === "queued");
     for (const t of queued.slice(0, slots)) {
-      startTaskDownload(t, true);
+      if (t.playlist?.fragments?.length) {
+        startTaskDownload(t, true);
+      } else {
+        // 无清单（刷新恢复等）：先占位为解析中，避免下次调度重复触发；
+        // 解析完成后由 autoDown 自动开始下载
+        updateTask(t.id, { state: "parsing" });
+        restartTask(t.id);
+      }
     }
   };
   dispatchRef.current = dispatchQueuedTasks;
@@ -1641,16 +2080,36 @@ export function M3u8StoreProvider(props: {
     };
   }, [ready, tasks, persistTasks, isPrimary]);
 
+  /**
+   * 同一轮同步推送的防重表（去重键 → 任务 id）。
+   * tasksRef 是渲染快照，同一 tick 连续收到两条相同推送时查不到彼此，靠它兜住。
+   */
+  const pendingAddsRef = useRef<Map<string, string>>(new Map());
+
   /** 追加任务并自动解析（m3u8AddTask 消息入口），返回任务 id */
   const addTask = useCallback(
     async (params: TaskParams): Promise<string> => {
-      // 防重：同 requestId（同一嗅探记录）或同 URL 的现存任务 → 忽略推送，直接返回已有任务
+      // 去重键：同一嗅探记录（requestId）或同一 m3u8 地址
+      const dedupeKeys = [
+        params?.requestId != null ? `r:${params.requestId}` : "",
+        params?.url ? `u:${params.url}` : ""
+      ].filter(Boolean);
+      // 防重 1：同 requestId 或同 URL 的现存任务 → 直接返回已有任务
       const dup = tasksRef.current.find(t =>
         (params?.requestId != null && t.requestId != null && String(t.requestId) === String(params.requestId)) ||
         (params?.url && t.url && t.url === params.url)
       );
       if (dup) { return dup.id; }
+      // 防重 2：本轮刚加入、状态还没回流到 tasksRef 的任务
+      for (const key of dedupeKeys) {
+        const pendingId = pendingAddsRef.current.get(key);
+        if (pendingId) { return pendingId; }
+      }
       const task = createTask(params ?? {});
+      for (const key of dedupeKeys) {
+        pendingAddsRef.current.set(key, task.id);
+        setTimeout(() => { pendingAddsRef.current.delete(key); }, 0);
+      }
       setTasks(prev => [...prev, task]);
       // 不默认展开任务详情（含首个任务）：统一折叠，由用户点击卡片展开
       if (task.url) {
@@ -1723,6 +2182,53 @@ export function M3u8StoreProvider(props: {
     chrome.runtime.onMessage.addListener(listener);
     return () => chrome.runtime.onMessage.removeListener(listener);
   }, [addTask]);
+
+  /**
+   * FFmpeg 完成回执：回执的 tabId 字段是任务 id（提交时写入），按它精确匹配任务，
+   * 收到本任务真正转码/落盘完成的信号后才标记完成。
+   */
+  useEffect(() => {
+    const listener = (msg: any) => {
+      if (msg?.Message !== "catCatchFFmpegResult" || msg.state !== "ok") { return; }
+      const taskId = typeof msg.tabId === "string" ? msg.tabId : "";
+      if (!taskId || !ffmpegHandoffRef.current.has(taskId)) { return; }
+      const info = ffmpegHandoffRef.current.get(taskId);
+      ffmpegHandoffRef.current.delete(taskId);
+      const task = tasksRef.current.find(t => t.id === taskId);
+      // 任务已重启/取消/关闭（当前不在合并态）：这次回执属于已作废的旧合并，
+      // 只释放 FFmpeg 队列，不能把重新开始的新流程标成「完成」
+      if (!task || task.state !== "merging") {
+        finishFfmpegJob();
+        return;
+      }
+      updateTask(taskId, { state: "complete", tips: info?.tip || "FFmpeg 处理完成" });
+      // 回执只是「FFmpeg 侧说处理完了」：FFmpeg 页随后才发起浏览器下载，
+      // 下载记录可能尚未生成/写完（probe 只查 state=complete 的记录），立即检测极易误判「无法确认」。
+      // 自动检测三次（10s/30s/60s），确认文件存在即停；仍查不到就定格结果，之后由用户手动「检」复核
+      const verifyDelays = [10000, 20000, 30000];
+      const verify = (attempt: number) => {
+        const cur = tasksRef.current.find(t => t.id === taskId);
+        if (!cur || cur.state !== "complete") { return; }
+        probeTaskFile(cur).then(result => {
+          setFileCheckResult(taskId, result);
+          if (result === "ok" || attempt >= verifyDelays.length - 1) { return; }
+          setTimeout(() => verify(attempt + 1), verifyDelays[attempt + 1]);
+        });
+      };
+      setTimeout(() => verify(0), verifyDelays[0]);
+      if (task?.requestId) {
+        broadcastProgress({ type: "complete", requestId: task.requestId });
+      }
+      maybeAutoClose(taskId);
+      dispatchRef.current?.();
+      // 回执已到：继续提交 FFmpeg 队列里的下一个任务
+      finishFfmpegJob();
+      // 累计处理量，达到上限且队列空闲时回收 FFmpeg 页
+      maybeRecycleFfmpegPage();
+    };
+    chrome.runtime.onMessage.addListener(listener);
+    return () => chrome.runtime.onMessage.removeListener(listener);
+  }, [updateTask, maybeAutoClose, finishFfmpegJob, maybeRecycleFfmpegPage, setFileCheckResult]);
 
   /** 获取当前查看的任务 */
   const getActiveTask = useCallback(
@@ -1863,14 +2369,16 @@ export function M3u8StoreProvider(props: {
     }
     // 停止后释放已下载缓冲（停止不支持断点续传，重新开始都是一次完整下载）
     releaseTaskBuffers(task);
-    updateTask(task.id, { state: "idle" });
+    // 缓冲没了就把进度归零，别让界面还显示已下载大半
+    resetLostProgress(task);
+    updateTask(task.id, { state: "idle", tips: "已停止下载，缓冲已释放，可重新开始" });
     // 停止后向侧边栏广播，资源行按钮从暂停态恢复为下载图标
     if (task.requestId) {
       broadcastProgress({ type: "stopped", requestId: task.requestId });
     }
     // 停止释放了并发额度：按 FIFO 补位启动排队中的任务
     setTimeout(() => dispatchRef.current?.(), 0);
-  }, [getActiveTask, releaseTaskBuffers, updateTask]);
+  }, [getActiveTask, releaseTaskBuffers, resetLostProgress, updateTask]);
 
   /** 切换任务暂停/继续：中止进行中请求、停止派发（已下载分片保留）或恢复派发；
    *  同时向侧边栏广播 paused/resumed 进度，资源行按钮同步切换 */
@@ -1906,13 +2414,15 @@ export function M3u8StoreProvider(props: {
         continue;
       }
       releaseTaskBuffers(task);
-      updateTask(task.id, { state: "idle" });
+      // 缓冲已释放：进度归零，避免界面仍显示满格
+      resetLostProgress(task);
+      updateTask(task.id, { state: "idle", tips: "已停止下载，缓冲已释放，可重新开始" });
       // 停止后向侧边栏广播，资源行按钮从暂停态恢复为下载图标
       if (task.requestId) {
         broadcastProgress({ type: "stopped", requestId: task.requestId });
       }
     }
-  }, [releaseTaskBuffers, updateTask]);
+  }, [releaseTaskBuffers, resetLostProgress, updateTask]);
 
   /** 重试当前任务的单个分片 */
   const retrySegment = useCallback(
@@ -1971,9 +2481,23 @@ export function M3u8StoreProvider(props: {
    * 4. 解析完成后由 autoDown 自动开始完整下载
    */
   const restartTask = useCallback(
-    (taskId: string) => {
+    /** @param verified 调用方已经做过文件落盘校验（避免重复查询下载记录） */
+    async (taskId: string, verified = false) => {
       const task = tasksRef.current.find(t => t.id === taskId);
       if (!task) {
+        return;
+      }
+      // 清掉该任务等待中的 FFmpeg 回执并释放队列占用：否则旧回执回来会把重启后的任务
+      // 重新标成「合并中/完成」，表现成点了重试没有任何效果（检测命中直接标完成时也要先释放）
+      if (ffmpegHandoffRef.current.delete(task.id)) {
+        finishFfmpegJob();
+      }
+      // 0. 真实状态校验：先确认文件是不是其实已经完整落盘（刷新前已完成、合并已落盘但回执丢失等），
+      //    已存在就不要无脑重新下载；只有确实没有文件时才从头解析下载。
+      //    合并中/待确认同样要检测：FFmpeg 可能已经写盘，只是回执没回来。
+      if (!verified && await isTaskFileSaved(task)) {
+        setFileCheckResult(task.id, "ok");
+        markTaskAsSaved(task, "检测到该文件已存在，未重新下载（如需重下请先删除文件）");
         return;
       }
       const rt = task.runtime;
@@ -1982,8 +2506,18 @@ export function M3u8StoreProvider(props: {
       const baseUrlVal = task.playlist?.url ?? task.url;
       // 1. 中止当前下载器并释放缓冲/流式写入器
       releaseTaskBuffers(task);
-      // 2. 清空运行时缓存（initSegment），密钥缓存保留避免重复拉取
+      // 旧文件检测结果随之失效：清除，避免新一轮下载完成后卡片仍显示旧的「文件不存在/无法确认」
+      setFileCheck(prev => {
+        if (!(taskId in prev)) { return prev; }
+        const next = { ...prev };
+        delete next[taskId];
+        return next;
+      });
+      // 2. 彻底清空运行时缓存（initSegment / 密钥 / 解密器）：这才是真正的「从头开始」。
+      //    旧密钥与 IV 可能和新清单不匹配（key 轮换、换清晰度），保留会让重试继续失败
       rt.initData.clear();
+      rt.keyContent.clear();
+      rt.decryptor = new AESDecryptor();
       rt.autoDownStarted = false;
       // 3. 移除旧请求头规则，parseTaskUrl 会按当前任务重新安装
       removeTaskHeadersRule(task);
@@ -1992,6 +2526,8 @@ export function M3u8StoreProvider(props: {
         state: "parsing",
         tips: "",
         autoDown: true,
+        // 重新开始后旧的 downloadId 失效，清空避免误用旧文件检测结果
+        downloadId: undefined,
         playlist: null,
         segments: [],
         progress: { success: 0, total: 0, percent: 0, buffersize: 0, duration: 0 },
@@ -1999,9 +2535,9 @@ export function M3u8StoreProvider(props: {
       });
       // 5. 从头解析：优先按 URL 重新拉取清单（可拿到最新分片地址），无 URL 时复用原始文本
       if (task.url) {
-        parseTaskUrl(task, task.url);
+        await parseTaskUrl(task, task.url);
       } else if (m3u8Content) {
-        parseTaskText(task, m3u8Content, baseUrlVal);
+        await parseTaskText(task, m3u8Content, baseUrlVal);
       } else {
         updateTask(task.id, {
           state: "error",
@@ -2012,44 +2548,50 @@ export function M3u8StoreProvider(props: {
       // 释放并发额度：让排队任务有机会补位（重试任务重新启动时还会再派发）
       dispatchRef.current?.();
     },
-    [parseTaskText, parseTaskUrl, releaseTaskBuffers, removeTaskHeadersRule, updateTask]
+    [parseTaskText, parseTaskUrl, releaseTaskBuffers, removeTaskHeadersRule, updateTask, setFileCheckResult, finishFfmpegJob, markTaskAsSaved]
   );
 
   /**
    * 重试指定失败任务（卡片级入口，不依赖展开态）：
-   * 失败时缓冲已被释放，无法续传失败分片或重试保存，因此这里做一次完整重新下载：
-   * 有解析结果 → 复用清单重置进度后重下；解析阶段失败（无清单）→ 走从头解析
+   * 失败时缓冲已被释放，无法续传失败分片或重试保存，因此这里做一次完整重新解析 + 下载。
+   * 关键：不复用旧清单 —— 失败分片地址通常带签名/时效，直接复用会瞬间又一次全部失败；
+   * 重新拉清单既能拿到最新地址，也能顺便校验原地址是否还有效。
    */
   const retryTask = useCallback(
-    (taskId: string) => {
+    async (taskId: string) => {
       const task = tasksRef.current.find(t => t.id === taskId);
       if (!task || task.state !== "error") {
         return;
       }
-      if (!task.playlist?.fragments?.length) {
-        restartTask(taskId);
+      // 真实状态校验：失败可能只是回执丢失，文件其实已保存成功 → 直接标完成，不重复下载
+      if (await isTaskFileSaved(task)) {
+        setFileCheckResult(task.id, "ok");
+        markTaskAsSaved(task, "检测到该文件已存在，无需重新下载");
         return;
       }
-      // 复用已解析清单：重置分片状态与进度后完整重新下载
-      // 失败任务现在会保留缓冲，重新下载前先释放旧的下载器与分片数据，避免两份数据同时占内存
-      releaseTaskBuffers(task);
-      const segments = task.playlist.fragments.map((f, i) => ({
-        index: i,
-        state: "pending" as const,
-        received: 0,
-        total: 0,
-        url: f.url,
-        retryCount: 0
-      }));
-      updateTask(task.id, {
-        state: "parsed",
-        tips: "",
-        segments,
-        progress: { success: 0, total: 0, percent: 0, buffersize: 0, duration: 0 }
-      });
-      startTaskDownload(task);
+      // 已检测过文件（确实不存在），交给从头解析，避免重启流程再查一次下载记录
+      await restartTask(taskId, true);
     },
-    [restartTask, startTaskDownload, updateTask, releaseTaskBuffers]
+    [restartTask, setFileCheckResult, markTaskAsSaved]
+  );
+
+  /**
+   * 强制重试指定失败任务（卡片级入口）：
+   * 用于下载中被强制中断/删除后恢复的任务，或普通重试被「文件已存在」检测误判跳过的场景。
+   * 与普通重试的区别：不做文件落盘检测，直接删除该任务的全部缓存数据
+   * （分片缓冲、流式写入器、initSegment、密钥、解密器、分片进度与 downloadId 均由 restartTask 清空），
+   * 然后重新解析清单并自动开始：有并发空位直接进入下载中，无空位进入排队中由调度器按序补位。
+   */
+  const forceRetryTask = useCallback(
+    async (taskId: string) => {
+      const task = tasksRef.current.find(t => t.id === taskId);
+      if (!task || task.state !== "error") {
+        return;
+      }
+      // verified=true：跳过 restartTask 内的文件存在检测，确保真正清空缓存从头重新下载
+      await restartTask(taskId, true);
+    },
+    [restartTask]
   );
 
   /**
@@ -2058,7 +2600,7 @@ export function M3u8StoreProvider(props: {
    * - 无清单（刷新恢复/取消后缓冲丢失）→ 重新解析，解析完成后自动开始
    */
   const startTask = useCallback(
-    (taskId: string) => {
+    async (taskId: string) => {
       const task = tasksRef.current.find(t => t.id === taskId);
       if (!task) { return; }
       // 已在运行/排队中的任务不重复启动
@@ -2071,13 +2613,19 @@ export function M3u8StoreProvider(props: {
       ) {
         return;
       }
+      // 真实状态校验：有保存记录时先确认文件是否已经落盘，已存在就不重复下载
+      if (task.downloadId != null && await isTaskFileSaved(task)) {
+        setFileCheckResult(task.id, "ok");
+        markTaskAsSaved(task, "检测到该文件已存在，无需重新下载");
+        return;
+      }
       if (task.playlist?.fragments?.length) {
         startTaskDownload(task);
       } else {
         restartTask(taskId);
       }
     },
-    [startTaskDownload, restartTask]
+    [startTaskDownload, restartTask, setFileCheckResult, markTaskAsSaved]
   );
 
   /**
@@ -2088,7 +2636,8 @@ export function M3u8StoreProvider(props: {
   const forceMergeTask = useCallback((task: M3u8Task, done?: () => void) => {
     const rt = task.runtime;
     const down = rt?.down;
-    if (!down || !rt.ctx || !down.success) { done?.(); return; }
+    // 真实状态校验：没有实际下载到的字节时不进入合并（避免空数据交给 FFmpeg 空转）
+    if (!down || !rt.ctx || !down.success || !((down.buffersize ?? 0) > 0)) { done?.(); return; }
     // 中断仍在进行中的分片下载
     down.stop();
     // 本次合并跳过的失败分片数
@@ -2102,10 +2651,23 @@ export function M3u8StoreProvider(props: {
     });
     // mergeTs 内部已过滤 buffer 空洞（失败分片）；autoClose 交给任务列表统一判断，避免误关整页
     // 以落盘终态为准标记完成/失败，避免"保存失败也显示成功"；结束后释放并发槽并补齐队列
-    mergeTs(down, rt.ctx, { ...task.options, autoClose: false }, undefined, (ok, error) => {
+    const usesFfmpeg = willUseFfmpeg(task.options, rt.ctx);
+    const runMerge = () => {
+      // 排队期间任务可能被关闭/取消/重试：rt.down 被释放即视为失效，跳过本次合并。
+      // 不要用 tasksRef 的 state 判断（入队瞬间 ref 仍是「下载中」，会误跳过自身）。
+      const cur = tasksRef.current.find(t => t.id === task.id);
+      if (!cur || rt.down !== down) {
+        if (usesFfmpeg) { finishFfmpegJob(); }
+        // 非 FFmpeg 的批量串行合并：失效也必须推进 done，否则后续任务的合并被静默中断
+        if (!usesFfmpeg) { done?.(); }
+        return;
+      }
+      mergeTs(down, rt.ctx, { ...task.options, autoClose: false }, undefined, (ok, error, downloadId) => {
+      if (usesFfmpeg) { finishFfmpegJob(); }
       if (ok) {
         updateTask(task.id, {
           state: "complete",
+          downloadId,
           tips: `已跳过 ${skipped} 个失败分片，下载完成`
         });
         if (task.requestId) {
@@ -2120,9 +2682,31 @@ export function M3u8StoreProvider(props: {
         releaseTaskBuffers(task);
       }
       dispatchRef.current?.();
-      done?.();
+      // FFmpeg 路径在入队时就已推进批量队列，这里避免重复回调
+      if (!usesFfmpeg) { done?.(); }
+    }, () => {
+      // 提交期间任务可能已被重启/取消：已失效就不再回写状态
+      const cur = tasksRef.current.find(t => t.id === task.id);
+      if (!cur || rt.down !== down) { finishFfmpegJob(); return; }
+      // FFmpeg 已接管：等完成回执再标记完成
+      ffmpegHandoffRef.current.set(task.id, {
+        at: Date.now(),
+        tip: `已跳过 ${skipped} 个失败分片，FFmpeg 处理完成`
+      });
+      updateTask(task.id, { state: "merging", tips: "已提交 FFmpeg，正在转码/保存…" });
     });
-  }, [updateTask, maybeAutoClose, releaseTaskBuffers]);
+    };
+    if (usesFfmpeg) {
+      // 串行提交：收到回执后再提交下一个 FFmpeg 任务
+      updateTask(task.id, { state: "merging", tips: "排队等待 FFmpeg 处理…" });
+      ffmpegQueueRef.current.push(runMerge);
+      pumpFfmpegQueue();
+      // 批量合并：逐个入队即可，由 FFmpeg 队列按回执串行推进
+      done?.();
+      return;
+    }
+    runMerge();
+  }, [updateTask, maybeAutoClose, releaseTaskBuffers, finishFfmpegJob, pumpFfmpegQueue]);
 
   /** 强制合并当前任务：跳过失败分片，用已下载完成的 buffer 合并输出 */
   const forceMerge = useCallback(() => {
@@ -2144,28 +2728,49 @@ export function M3u8StoreProvider(props: {
     run(0);
   }, [forceMergeTask]);
 
-  /** 批量：重试全部失败任务（按并发上限自动排队） */
-  const retryAllFailed = useCallback(() => {
+  /**
+   * 批量：重试全部失败任务
+   * 逐个串行重试（每个先检测文件、再重新解析清单）：同时重新解析一批任务容易触发站点限流，
+   * 反而导致整批一起失败；下载阶段仍由并发调度器控制
+   */
+  const retryAllFailed = useCallback(async () => {
     const ids = tasksRef.current.filter(t => t.state === "error").map(t => t.id);
     if (!ids.length) { return; }
-    for (const id of ids) { retryTask(id); }
+    for (const id of ids) {
+      await retryTask(id);
+    }
   }, [retryTask]);
 
   /**
    * 批量：开始全部「等待下载」任务（idle 与已解析未开始的 parsed）
-   * 有解析结果的直接开始下载，刷新恢复等无清单的任务重新解析后自动下载
+   * 先占用空闲并发槽逐个启动，超出的统一进入「排队中」，
+   * 由调度器在槽位空出后按加入顺序自动推进（避免一次性全部变「下载中」）
    */
   const startAllIdle = useCallback(() => {
     const list = tasksRef.current.filter(t => t.state === "idle" || t.state === "parsed");
     if (!list.length) { return; }
+    // 当前已占用的槽位（含本轮已派发的）
+    let running = occupiedSlots(tasksRef.current);
     for (const t of list) {
+      if (running >= maxParallelTasks) {
+        // 没有空位：先放进排队中，不进入下载态
+        updateTask(t.id, { state: "queued", tips: "排队等待并发空位，自动开始" });
+        if (t.requestId) { broadcastProgress({ type: "queued", requestId: t.requestId }); }
+        continue;
+      }
+      running++;
       if (t.playlist?.fragments?.length) {
         startTaskDownload(t);
       } else {
+        // 无清单（刷新恢复等）：先占位为解析中（避免重复点击再次派发），再从头解析，
+        // 解析完成后由 autoDown 自动开始下载
+        updateTask(t.id, { state: "parsing" });
         restartTask(t.id);
       }
     }
-  }, [restartTask, startTaskDownload]);
+    // 兜底：仍有空位时让调度器按 FIFO 补齐（例如个别任务启动后立即结束）
+    dispatchRef.current?.();
+  }, [maxParallelTasks, restartTask, startTaskDownload, updateTask]);
 
   /** 批量：取消全部排队中的任务（回到「等待下载」，不占用并发槽） */
   const cancelQueuedTasks = useCallback(() => {
@@ -2178,20 +2783,29 @@ export function M3u8StoreProvider(props: {
     }
   }, [updateTask]);
 
-  /** 批量：取消全部下载中/已暂停的任务（释放缓冲，回到「等待下载」，并补位队列） */
+  /**
+   * 批量：取消全部进行中的任务（下载中/暂停/合并中/待确认）
+   * 合并中的任务无法真正撤回 FFmpeg 页的转码，这里只解除本地等待与占用：
+   * 清掉回执等待项、释放缓冲并回到「等待下载」，之后旧回执也不会改写状态
+   */
   const cancelActiveTasks = useCallback(() => {
     const list = tasksRef.current.filter(
-      t => t.state === "downloading" || t.state === "paused"
+      t => t.state === "downloading" || t.state === "paused" ||
+        t.state === "merging" || t.state === "unconfirmed"
     );
     if (!list.length) { return; }
     for (const t of list) {
+      // 合并中/待确认：解除 FFmpeg 等待并释放队列占用，避免旧回执再把它标成完成
+      if (ffmpegHandoffRef.current.delete(t.id)) { finishFfmpegJob(); }
       releaseTaskBuffers(t);
+      // 缓冲已释放：进度归零，避免界面仍显示满格
+      resetLostProgress(t);
       updateTask(t.id, { state: "idle", tips: "已取消下载，缓冲已释放，可重新开始" });
       if (t.requestId) { broadcastProgress({ type: "stopped", requestId: t.requestId }); }
     }
     // 取消释放了并发额度：启动排队中的下一个任务
     setTimeout(() => dispatchRef.current?.(), 0);
-  }, [releaseTaskBuffers, updateTask]);
+  }, [releaseTaskBuffers, resetLostProgress, updateTask, finishFfmpegJob]);
 
   /** 单条取消：排队中→直接回到等待下载；下载中/已暂停→释放缓冲后回到等待下载 */
   const cancelTask = useCallback((taskId: string) => {
@@ -2204,12 +2818,14 @@ export function M3u8StoreProvider(props: {
     }
     if (t.state === "downloading" || t.state === "paused") {
       releaseTaskBuffers(t);
+      // 缓冲已释放：进度归零，避免界面仍显示满格
+      resetLostProgress(t);
       updateTask(t.id, { state: "idle", tips: "已取消下载，缓冲已释放，可重新开始" });
       if (t.requestId) { broadcastProgress({ type: "stopped", requestId: t.requestId }); }
       // 取消释放了并发额度：启动排队中的下一个任务
       setTimeout(() => dispatchRef.current?.(), 0);
     }
-  }, [releaseTaskBuffers, updateTask]);
+  }, [releaseTaskBuffers, resetLostProgress, updateTask]);
 
   /** 批量：暂停全部下载中的任务（保留已下载缓冲，可继续/取消） */
   const pauseAllActive = useCallback(() => {
@@ -2229,6 +2845,35 @@ export function M3u8StoreProvider(props: {
     // skipSync=true：已完成任务的侧边栏记录早已按待办语义移除，无需再回删
     for (const id of ids) { closeTask(id, true); }
   }, [closeTask]);
+
+  /**
+   * 检测指定已完成任务的文件是否存在
+   * - 有 downloadId（直连保存）：按 id 精确查询
+   * - 无 downloadId（FFmpeg 保存/旧记录）：按输出文件名在最近的完成记录里近似匹配
+   */
+  const checkTaskFile = useCallback((taskId: string) => {
+    const task = tasksRef.current.find(t => t.id === taskId);
+    if (!task) { return; }
+    probeTaskFile(task).then(result => setFileCheckResult(taskId, result));
+  }, [setFileCheckResult]);
+  // 供早期回调（FFmpeg 回执/合并完成）自动触发一次落盘检测
+  checkFileRef.current = checkTaskFile;
+
+  /**
+   * 检测全部已完成任务，返回汇总结果
+   * @returns ok=文件存在数；missing=文件不存在数；unknown=无法确认数
+   */
+  const checkAllCompleted = useCallback(async () => {
+    const list = tasksRef.current.filter(t => t.state === "complete");
+    const summary = { ok: 0, missing: 0, unknown: 0 };
+    if (!list.length) { return summary; }
+    const results = await Promise.all(list.map(t => probeTaskFile(t)));
+    results.forEach((r, i) => {
+      summary[r]++;
+      setFileCheckResult(list[i].id, r);
+    });
+    return summary;
+  }, [setFileCheckResult]);
 
   /** 设置当前任务的密钥信息 */
   const setKeyInfo = useCallback(
@@ -2309,6 +2954,7 @@ export function M3u8StoreProvider(props: {
     takeOverPrimary,
     focusPrimaryPage,
     tasks,
+    unsavedIds,
     activeTaskId,
     setActiveTaskId,
     addTask,
@@ -2342,6 +2988,7 @@ export function M3u8StoreProvider(props: {
     retrySegment,
     retryAllErrors,
     retryTask,
+    forceRetryTask,
     startTask,
     restartTask,
     forceMerge,
@@ -2357,6 +3004,9 @@ export function M3u8StoreProvider(props: {
     cancelTask,
     pauseAllActive,
     clearCompletedTasks,
+    fileCheck,
+    checkTaskFile,
+    checkAllCompleted,
     buffersAvailable: !!(activeTask?.runtime.down && activeTask.runtime.ctx),
     displayFileName: activeTask ? computeFileName(activeTask) : "",
     setKeyInfo,

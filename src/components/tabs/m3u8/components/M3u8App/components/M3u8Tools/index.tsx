@@ -68,10 +68,12 @@ export function M3u8Tools() {
           </button>
         )}
 
-        {/* 发送到 FFmpeg */}
+        {/* 发送到 FFmpeg：下载/合并中必须禁用——此时再触发 startDownload 会把 merging 状态
+            冲成排队中/下载中（下载器已是 done 态不再发事件），表现为「点了没用」并打乱状态机 */}
         <button
           id="sendFfmpeg"
           className="button"
+          disabled={isDownloading}
           onClick={() => {
             updateOptions({ ffmpeg: true, streamSaver: false });
             startDownload();

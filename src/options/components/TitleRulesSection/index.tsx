@@ -16,7 +16,7 @@ export function TitleRulesSection() {
     const rows: any[] = options.titleRules || []
     const debounceRef = useRef<any>(null)
 
-    /** 行变更后保存 */
+    /** 行变更后保存（名称规则存 local，避免 sync 配额/写频率导致丢失） */
     const handleRowsChange = (newRows: any[]) => {
         updateOption("titleRules", newRows)
         clearTimeout(debounceRef.current)
@@ -33,14 +33,18 @@ export function TitleRulesSection() {
                     state: !!row.state
                 })
             }
-            chrome.storage.sync.set({ titleRules })
+            chrome.storage.local.set({ titleRules }, () => {
+                if (chrome.runtime.lastError) {
+                    console.warn("[猫爪] 名称规则保存失败：", chrome.runtime.lastError.message)
+                }
+            })
         }, 200)
     }
 
     /** 重置 */
     const handleReset = () => {
         if (!confirm(i18n.confirmReset)) { return }
-        chrome.storage.sync.set({ titleRules: G.OptionLists.titleRules }, reload)
+        chrome.storage.local.set({ titleRules: G.OptionLists.titleRules }, reload)
     }
 
     return (

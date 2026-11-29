@@ -1,6 +1,6 @@
 /**
  * 本站设置面板（底栏 🎛）：自动下载开关 / 名称规则（点选设置+本站规则管理）
- * TitleRuleButton 迁移自原 FeaturesPanel；规则存 chrome.storage.sync 的 titleRules
+ * TitleRuleButton 迁移自原 FeaturesPanel；规则存 chrome.storage.local 的 titleRules
  * （发送到本地已按需求隐藏，功能本身保留在设置页与消息链路中）
  */
 // @ts-nocheck
@@ -9,6 +9,33 @@ import { G, i18n } from "~lib/init"
 import { useMediaStore } from "~sidepanel/store"
 import { sendMessage, tabSendMessage } from "~components/shared/api"
 import { showTips } from "~components/shared/toast-bus"
+
+/**
+ * 读取名称规则：以 local 为准（持久可靠），local 还没写入时兼容旧 sync 数据
+ * @param cb 读取完成回调
+ */
+function readTitleRules(cb: (rules: any[]) => void) {
+  chrome.storage.local.get({ titleRules: null }, (items: any) => {
+    if (Array.isArray(items.titleRules)) { cb(items.titleRules); return }
+    chrome.storage.sync.get({ titleRules: [] }, (syncItems: any) => {
+      cb(syncItems.titleRules || [])
+    })
+  })
+}
+
+/**
+ * 写入名称规则到 local；写入失败（配额等）时明确提示，避免静默丢失
+ * @param rules 规则数组
+ * @param done  写入完成回调
+ */
+function writeTitleRules(rules: any[], done?: () => void) {
+  chrome.storage.local.set({ titleRules: rules }, () => {
+    if (chrome.runtime.lastError) {
+      showTips("名称规则保存失败：" + chrome.runtime.lastError.message, 2500)
+    }
+    done?.()
+  })
+}
 
 /** 本站设置视图 */
 export function SettingsPanel() {
@@ -56,8 +83,7 @@ function TitleRuleButton() {
       let hostname = ""
       try { hostname = new URL(tab.url).hostname } catch { return }
       if (!hostname) { return }
-      chrome.storage.sync.get({ titleRules: [] }, (items: any) => {
-        const rules = items.titleRules || []
+      readTitleRules((rules) => {
         const matchDomain = (h: string, p: string) => {
           if (!p) { return false }
           if (p === "*") { return true }
@@ -177,8 +203,8 @@ function SiteTitleRules() {
       try { host = new URL(tab.url).hostname } catch { return }
       setHostname(host)
       if (!host) { return }
-      chrome.storage.sync.get({ titleRules: [] }, (items: any) => {
-        const all = (items.titleRules || []).map((r: any, i: number) => ({
+      readTitleRules((list) => {
+        const all = list.map((r: any, i: number) => ({
           ...r,
           _index: i
         }))
@@ -198,16 +224,13 @@ function SiteTitleRules() {
 
   /** 写回规则数组（剥掉辅助索引字段）后刷新 */
   const save = (all: any[]) => {
-    chrome.storage.sync.set(
-      { titleRules: all.map(({ _index, ...r }) => r) },
-      refresh
-    )
+    writeTitleRules(all.map(({ _index, ...r }) => r), refresh)
   }
 
   /** 停用/启用规则（保留配置仅切换 state） */
   const toggleRule = (rule: any) => {
-    chrome.storage.sync.get({ titleRules: [] }, (items: any) => {
-      const all = [...(items.titleRules || [])]
+    readTitleRules((list) => {
+      const all = [...list]
       if (all[rule._index]) {
         all[rule._index] = { ...all[rule._index], state: !rule.state }
       }
@@ -218,8 +241,8 @@ function SiteTitleRules() {
   /** 删除规则（二次确认） */
   const removeRule = (rule: any) => {
     if (!confirm(`删除规则 ${rule.domain} → ${rule.selector}？`)) { return }
-    chrome.storage.sync.get({ titleRules: [] }, (items: any) => {
-      const all = [...(items.titleRules || [])]
+    readTitleRules((list) => {
+      const all = [...list]
       all.splice(rule._index, 1)
       save(all)
     })

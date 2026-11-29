@@ -378,9 +378,12 @@ export function MpdStoreProvider(props: { children: React.ReactNode }) {
         area.get(PAGE_OWNER_KEY, (res: any) => {
           if (cancelled) { return; }
           const owner = res?.[PAGE_OWNER_KEY] as PageOwnerInfo | undefined;
+          // 同一个标签页：说明是刷新前旧实例留下的锁，直接接管，不弹「已有下载页」提示
+          const sameTab = owner?.tabId != null && tabId != null && owner.tabId === tabId;
           const alive =
             !!owner &&
             owner.instanceId !== instanceId &&
+            !sameTab &&
             Date.now() - (owner.ts || 0) < PAGE_OWNER_STALE_MS;
           if (alive && !takeover) {
             // 已有活跃主实例：本页降级为副实例，只显示提示
@@ -421,15 +424,21 @@ export function MpdStoreProvider(props: { children: React.ReactNode }) {
     };
     chrome.storage.onChanged.addListener(onChanged);
 
+    /** 刷新/关闭页面时同步释放主实例锁（React 卸载不一定执行），避免下次打开误判有活跃页面 */
+    const releaseOwner = () => {
+      if (!ownerClaimedRef.current) { return; }
+      ownerClaimedRef.current = false;
+      try { area.remove(PAGE_OWNER_KEY); } catch { /* ignore */ }
+    };
+    window.addEventListener("pagehide", releaseOwner);
+
     return () => {
       cancelled = true;
+      window.removeEventListener("pagehide", releaseOwner);
       chrome.storage.onChanged.removeListener(onChanged);
       stopHeartbeat();
       // 页面关闭时释放主实例锁，其他页面可立即接管
-      if (ownerClaimedRef.current) {
-        ownerClaimedRef.current = false;
-        try { area.remove(PAGE_OWNER_KEY); } catch { /* ignore */ }
-      }
+      releaseOwner();
     };
   }, []);
 
@@ -1043,9 +1052,20 @@ export function MpdStoreProvider(props: { children: React.ReactNode }) {
   );
 
   /** 追加任务并自动解析（mpdAddTask 消息入口），返回任务 id */
+  /**
+   * 同一轮同步推送的防重表（去重键 → 任务 id）。
+   * tasksRef 是渲染快照，同一 tick 连续收到两条相同推送时查不到彼此，靠它兜住。
+   */
+  const pendingAddsRef = useRef<Map<string, string>>(new Map());
+
   const addTask = useCallback(
     async (params: MpdTaskParams): Promise<string> => {
-      // 防重：同 requestId（同一嗅探记录）或同 URL 的现存任务 → 忽略推送，直接返回已有任务
+      // 去重键：同一嗅探记录（requestId）或同一 MPD 地址
+      const dedupeKeys = [
+        params?.requestId != null ? `r:${params.requestId}` : "",
+        params?.url ? `u:${params.url}` : ""
+      ].filter(Boolean);
+      // 防重 1：同 requestId（同一嗅探记录）或同 URL 的现存任务 → 忽略推送，直接返回已有任务
       const dup = tasksRef.current.find(t =>
         (params?.requestId &&
           t.requestId &&
@@ -1053,7 +1073,16 @@ export function MpdStoreProvider(props: { children: React.ReactNode }) {
         (params?.url && t.url && t.url === params.url)
       );
       if (dup) { return dup.id; }
+      // 防重 2：本轮刚加入、状态还没回流到 tasksRef 的任务
+      for (const key of dedupeKeys) {
+        const pendingId = pendingAddsRef.current.get(key);
+        if (pendingId) { return pendingId; }
+      }
       const task = createTask(params ?? {});
+      for (const key of dedupeKeys) {
+        pendingAddsRef.current.set(key, task.id);
+        setTimeout(() => { pendingAddsRef.current.delete(key); }, 0);
+      }
       setTasks(prev => [...prev, task]);
       if (task.url) {
         parseTask(task);

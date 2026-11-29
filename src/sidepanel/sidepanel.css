@@ -369,7 +369,8 @@ body {
     transition: left 0.2s;
 }
 .toggleRow .switch.on {
-    background: var(--switch-on-color);
+    /* 选中态固定绿色：原先用主题变量（暗色下为半透明蓝，视觉上发灰），开启状态不直观 */
+    background: #22c55e;
 }
 .toggleRow .switch.on .thumb {
     left: 18px;
@@ -1430,7 +1431,8 @@ label {
 #AutoDown.on {
     color: var(--p-accent);
     border-color: var(--p-accent-soft);
-    background: var(--p-accent-soft);
+    /* 该 ID 选择器优先级高于 .toggleRow .switch.on，背景必须同步为绿色，否则覆盖开关选中色 */
+    background: #22c55e;
 }
 /* 本站已存名称规则列表 */
 .siteRules {

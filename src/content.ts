@@ -275,12 +275,13 @@ export const config: PlasmoCSConfig = {
         if (!selector) { return; }
         const domain = location.hostname;
         try {
-            chrome.storage.sync.get({ titleRules: [] }, function (items) {
-                const rules = items.titleRules || [];
+            // 名称规则统一存 local（sync 有配额/写频率限制，规则容易丢）
+            chrome.storage.local.get({ titleRules: [] }, function (items) {
+                const rules = Array.isArray(items.titleRules) ? items.titleRules : [];
                 const idx = rules.findIndex(r => r && r.domain === domain);
                 const rule = { domain: domain, selector: selector, attr: attr || "", regex: "", state: true };
                 if (idx >= 0) { rules[idx] = rule; } else { rules.push(rule); }
-                chrome.storage.sync.set({ titleRules: rules }, function () {
+                chrome.storage.local.set({ titleRules: rules }, function () {
                     // 规则已更新，通知立即用新规则重新提取标题
                     window.dispatchEvent(new CustomEvent("catcatch:titleRuleSaved"));
                 });
@@ -482,11 +483,14 @@ export const config: PlasmoCSConfig = {
             const regexStr = "^" + pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*?') + "$";
             try { return new RegExp(regexStr, 'i').test(hostname); } catch (e) { return false; }
         }
-        // 从 storage 读取标题规则；支持通配符域名匹配
+        // 从 storage 读取标题规则；支持通配符域名匹配（规则存 local，兼容旧 sync 数据）
         function loadTitleRules(cb) {
             try {
-                chrome.storage.sync.get({ titleRules: [] }, function (items) {
-                    cb(items.titleRules || []);
+                chrome.storage.local.get({ titleRules: null }, function (items) {
+                    if (Array.isArray(items.titleRules)) { cb(items.titleRules); return; }
+                    chrome.storage.sync.get({ titleRules: [] }, function (syncItems) {
+                        cb(syncItems.titleRules || []);
+                    });
                 });
             } catch (e) { cb([]); }
         }

@@ -747,6 +747,19 @@ a.json-placeholder:hover {
 .taskListView {
   margin-top: 8px;
 }
+/* 吸顶区：标题 + 状态筛选 + 操作按钮，列表滚动时保持可见 */
+.taskStickyHead {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  background: var(--background-color);
+  /* 抵消 taskPageFull 的左右内边距，让吸顶背景铺满整行 */
+  margin: 0 -16px;
+  padding: 0 16px 10px;
+}
+.taskStickyHead .optionsTitle {
+  margin: 0 0 10px;
+}
 /* 状态筛选条：全部 / 下载中 / 排队中 / 下载完成 / 下载失败 */
 .taskFilterChip {
   display: inline-flex;
@@ -789,6 +802,56 @@ a.json-placeholder:hover {
 .taskFilterCount.error {
   background: rgba(239, 68, 68, 0.18);
   color: var(--text-error-color, #ef4444);
+}
+/* 下载中分类里的合并中任务计数：蓝色提示，与失败/总数徽标区分 */
+.taskFilterCount.merging {
+  background: rgba(59, 130, 246, 0.18);
+  color: #3b82f6;
+}
+/* 分类下的子筛选行（如「下载完成」下的 全部 / 只看异常），与主状态分类分层展示 */
+.taskSubFilter {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 0 8px;
+  padding-left: 2px;
+}
+.taskSubChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 12px;
+  border: 1px dashed var(--border-color, rgba(128, 128, 128, 0.35));
+  background: transparent;
+  color: var(--text-color);
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+  opacity: 0.8;
+}
+.taskSubChip.active {
+  border-style: solid;
+  border-color: #22c55e;
+  color: #22c55e;
+  opacity: 1;
+}
+/* 页面内轻提示（批量检测等操作结果）：固定在顶部居中，避免沉在页面底部被忽略 */
+.taskToast {
+  position: fixed;
+  left: 50%;
+  top: 20px;
+  transform: translateX(-50%);
+  z-index: 9999;
+  max-width: 80vw;
+  padding: 10px 16px;
+  border-radius: 8px;
+  background: rgba(30, 30, 30, 0.92);
+  color: #fff;
+  font-size: 13px;
+  line-height: 1.5;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
+  pointer-events: none;
 }
 /* 任务卡片列表 */
 .taskList {
@@ -1058,6 +1121,14 @@ a.json-placeholder:hover {
   color: #f59e0b;
 }
 .taskDot.paused {
+  background: #f59e0b;
+}
+/* 待确认（FFmpeg 超时未回执）：琥珀色，提示需要用户去 FFmpeg 页面确认 */
+.taskDot.unconfirmed,
+.taskBadge.unconfirmed {
+  color: #f59e0b;
+}
+.taskDot.unconfirmed {
   background: #f59e0b;
 }
 @keyframes taskPulse {

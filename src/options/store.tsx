@@ -36,7 +36,8 @@ const OptionsStoreContext = createContext<OptionsStoreValue | null>(null)
 const debounceTimers: Record<string, any> = {}
 
 /**
- * 从 chrome.storage.sync 读取所有 G.OptionLists 默认键，合并默认值
+ * 从 chrome.storage.sync 读取所有 G.OptionLists 默认键，合并默认值；
+ * 名称规则（titleRules）单独从 local 读取（sync 有配额/写频率限制，规则容易丢）
  */
 function loadOptions(): Promise<Record<string, any>> {
     return new Promise((resolve) => {
@@ -49,7 +50,12 @@ function loadOptions(): Promise<Record<string, any>> {
                     items[key] = G.OptionLists[key]
                 }
             }
-            resolve(items)
+            chrome.storage.local.get({ titleRules: null }, (localItems: any) => {
+                if (Array.isArray(localItems?.titleRules)) {
+                    items.titleRules = localItems.titleRules
+                }
+                resolve(items)
+            })
         })
     })
 }
@@ -76,9 +82,14 @@ export function OptionsStoreProvider(props: { children: React.ReactNode }) {
         return () => { cancelled = true }
     }, [])
 
-    /** 写入 storage.sync（带可选防抖） */
+    /** 写入 storage（名称规则写 local，其余写 sync；带可选防抖） */
     const saveToStorage = useCallback((key: string, value: any, debounce = 0) => {
         const doSave = () => {
+            // 名称规则存 local：sync 有单项 8KB / 写频率限制，规则容易静默写失败
+            if (key === "titleRules") {
+                chrome.storage.local.set({ [key]: value })
+                return
+            }
             chrome.storage.sync.set({ [key]: value })
         }
         if (debounce > 0) {
@@ -96,10 +107,16 @@ export function OptionsStoreProvider(props: { children: React.ReactNode }) {
         saveToStorage(key, value, debounce)
     }, [saveToStorage])
 
-    /** 批量更新 */
+    /** 批量更新（名称规则写 local，其余写 sync） */
     const updateOptions = useCallback((data: Record<string, any>) => {
         setOptions((prev) => ({ ...prev, ...data }))
-        chrome.storage.sync.set(data)
+        const { titleRules, ...rest } = data
+        if (titleRules !== undefined) {
+            chrome.storage.local.set({ titleRules })
+        }
+        if (Object.keys(rest).length > 0) {
+            chrome.storage.sync.set(rest)
+        }
     }, [])
 
     /** 仅覆盖本地 state，不写 storage（用于临时编辑态） */
@@ -107,14 +124,24 @@ export function OptionsStoreProvider(props: { children: React.ReactNode }) {
         setOptions((prev) => ({ ...prev, [key]: value }))
     }, [])
 
-    /** 重置指定键到默认值并写 storage */
+    /** 重置指定键到默认值并写 storage（名称规则写 local） */
     const resetOption = useCallback((keys: string[]) => {
         const data: Record<string, any> = {}
+        const localData: Record<string, any> = {}
         for (const key of keys) {
-            data[key] = G.OptionLists[key]
+            if (key === "titleRules") {
+                localData[key] = G.OptionLists[key]
+            } else {
+                data[key] = G.OptionLists[key]
+            }
         }
-        setOptions((prev) => ({ ...prev, ...data }))
-        chrome.storage.sync.set(data)
+        setOptions((prev) => ({ ...prev, ...data, ...localData }))
+        if (Object.keys(data).length > 0) {
+            chrome.storage.sync.set(data)
+        }
+        if (Object.keys(localData).length > 0) {
+            chrome.storage.local.set(localData)
+        }
     }, [])
 
     /** 重载页面 */
