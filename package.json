@@ -1,7 +1,7 @@
 {
   "name": "media-paw",
   "displayName": "猫爪",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "description": "猫爪 - 浏览器媒体嗅探扩展",
   "author": "dubaohao",
   "scripts": {
